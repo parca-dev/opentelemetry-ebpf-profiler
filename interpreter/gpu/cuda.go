@@ -15,7 +15,6 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/interpreter"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/libpf/pfelf"
-	"go.opentelemetry.io/ebpf-profiler/libpf/pfunsafe"
 	"go.opentelemetry.io/ebpf-profiler/metrics"
 	"go.opentelemetry.io/ebpf-profiler/process"
 	"go.opentelemetry.io/ebpf-profiler/remotememory"
@@ -97,8 +96,10 @@ const (
 // CuptiKernelStatsEvent matches the fixed part of struct kernel_stats_event
 // in cuda.ebpf.c: one (device, stream, kernel) delta from a parcagpu
 // kernel_stats firing, counted before parcagpu's launch rate limiter.
-// Records are variable-length: the NUL-terminated kernel name (at most
-// MAX_KERNEL_NAME_LEN bytes) follows and the record ends with it.
+// Records are variable-length: a NUL-terminated kernel name (at most
+// MAX_KERNEL_NAME_LEN bytes) follows and the record ends with it. Shims that
+// pass CUPTI's own name pointer send it in NamePtr instead (resolve it with
+// ResolveKernelName) and the trailing name is empty; KernelStatsName does both.
 type CuptiKernelStatsEvent struct {
 	EventType  uint32
 	Pid        uint32
@@ -110,6 +111,17 @@ type CuptiKernelStatsEvent struct {
 	_pad       uint32
 	Executions uint64 // kernel executions, graph kernel nodes included
 	TotalNs    uint64 // summed kernel duration
+	NamePtr    uint64 // user-space address of the name, or 0 if the name follows
+}
+
+// KernelStatsName returns a kernel_stats record's kernel name: resolved from
+// ev.NamePtr when set, else the NUL-terminated name in tail (the record bytes
+// after CuptiKernelStatsEvent).
+func KernelStatsName(ev *CuptiKernelStatsEvent, tail []byte) libpf.String {
+	if ev.NamePtr != 0 {
+		return ResolveKernelName(libpf.PID(ev.Pid), ev.NamePtr)
+	}
+	return libpf.Intern(string(nullTerm(tail)))
 }
 
 // MaxNvtxNameLen mirrors MAX_NVTX_NAME_LEN from support/ebpf/cuda.ebpf.c.
@@ -182,15 +194,15 @@ type CuptiCubinUnloadedEvent struct {
 // matches the C byte layout.  Only CubinCRC, PCOffset, FunctionIndex and
 // StallReasonCount are consumed on the Go side; the rest are anonymous padding
 // placeholders so the single-shot bpf_probe_read_user lands the consumed fields
-// at the right offsets.  The function-name and stall-reason pointers are used
-// by BPF in-kernel before the event is submitted to the ringbuf.
+// at the right offsets.  The stall-reason pointer is used by BPF in-kernel
+// before the event is submitted; the function-name pointer is resolved here.
 type CuptiPCData struct {
 	_                uint64 // size
 	CubinCRC         uint64
 	PCOffset         uint64
 	FunctionIndex    uint32 // CUPTI's per-module function id; logged for correlation
 	_                uint32 // _pc_pad
-	_                uint64 // function_name_ptr (used by BPF only)
+	FunctionNamePtr  uint64 // user-space address; see ResolveKernelName
 	StallReasonCount uint64
 	_                uint64 // stall_reason_ptr (used by BPF only)
 }
@@ -204,7 +216,6 @@ type CuptiPCSampleEvent struct {
 	Data          CuptiPCData
 	CorrelationID uint32
 	DeviceID      uint32
-	FunctionName  [128]byte
 	StallReasons  [64]CuptiStallReason
 }
 
@@ -378,7 +389,7 @@ type CuptiKernelEvent struct {
 	Start, End, GraphNodeId uint64
 	Id                      uint32
 	Dev, Stream, Graph      uint32
-	KernelName              [256]byte
+	NamePtr                 uint64 // user-space address; see ResolveKernelName
 }
 
 // mmapMonitorWarnOnce makes sure a failed MMAP monitor start is only logged
@@ -494,6 +505,7 @@ func (d *data) attach(ebpf interpreter.EbpfHandler, pid libpf.PID, path string,
 	}
 	le.refs++
 
+	startKernelNames(pid)
 	gpuFixers.Store(pid, newGpuTraceFixer(d.pcSampleHasDevice))
 	return &Instance{
 		d:    d,
@@ -505,6 +517,7 @@ func (d *data) attach(ebpf interpreter.EbpfHandler, pid libpf.PID, path string,
 
 func (i *Instance) Detach(_ interpreter.EbpfHandler, _ libpf.PID) error {
 	gpuFixers.Delete(i.pid)
+	stopKernelNames(i.pid)
 	DeleteStallReasonMap(uint32(i.pid))
 	DeleteGpuConfigs(uint32(i.pid))
 	DeleteDeviceInfos(uint32(i.pid))
@@ -733,8 +746,7 @@ func emitPCSample(ev *CuptiPCSampleEvent, rep reporter.TraceReporter, cpuTrace *
 	if !ok {
 		return
 	}
-	// Transient: kernelName is interned (copied) before ev goes out of scope.
-	kernelName := pfunsafe.ToString(nullTerm(ev.FunctionName[:]))
+	kernelName := ResolveKernelName(libpf.PID(ev.Pid), ev.Data.FunctionNamePtr).String()
 
 	// Decode the SASS instruction at this offset, surfaced as the
 	// "cuda_sass_instruction" sample label.
@@ -995,11 +1007,9 @@ func (f *gpuTraceFixer) prepTrace(trace *libpf.Trace, meta *samples.TraceEventMe
 		out.Trace.CustomLabels[cudaGraph] = libpf.Intern(strconv.FormatUint(uint64(ev.Graph), 10))
 	}
 
-	// Extract kernel name from timing event and update the CUDA frame.
-	// libpf.Intern copies, so sharing ev's backing array via ToString is safe.
-	nameBytes := nullTerm(ev.KernelName[:])
-	if len(nameBytes) > 0 {
-		funcName := libpf.Intern(pfunsafe.ToString(nameBytes))
+	// Resolve the kernel name and update the CUDA frame. The ringbuf reader
+	// already resolved it while the process was alive, so this hits the cache.
+	if funcName := ResolveKernelName(libpf.PID(ev.Pid), ev.NamePtr); funcName != libpf.NullString {
 		out.Trace.Frames[cudaFrameIdx] = unique.Make(libpf.Frame{
 			Type:         out.Trace.Frames[cudaFrameIdx].Value().Type,
 			FunctionName: funcName,
@@ -1155,6 +1165,11 @@ func MaybeClearAll() []metrics.Metric {
 		out = append(out,
 			metrics.Metric{ID: metrics.IDCudaTimesCleared, Value: metrics.MetricValue(totalTimesCleared)},
 			metrics.Metric{ID: metrics.IDCudaTracesCleared, Value: metrics.MetricValue(totalTracesCleared)},
+		)
+	}
+	if n := kernelNameReadErrors.Swap(0); n > 0 {
+		out = append(out,
+			metrics.Metric{ID: metrics.IDCudaKernelNameReadErrors, Value: metrics.MetricValue(n)},
 		)
 	}
 	if totalPendingEvicted > 0 {

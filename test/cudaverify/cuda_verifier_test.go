@@ -173,6 +173,7 @@ func runEndToEnd(t *testing.T, multiProbe bool) {
 	// simulation several times — on slow CI the uprobes may not be fully
 	// active in the kernel immediately after the interpreter is detected.
 	var events []gpu.CuptiKernelEvent
+	var eventNames []string
 	var stats []gpu.CuptiKernelStatsEvent
 	var statsNames []string
 	var rec ringbuf.Record
@@ -232,14 +233,13 @@ func runEndToEnd(t *testing.T, multiProbe bool) {
 			if len(rec.RawSample) >= int(unsafe.Sizeof(gpu.CuptiKernelStatsEvent{})) &&
 				binary.NativeEndian.Uint32(rec.RawSample[:4]) == gpu.EventTypeKernelStats {
 				ev := (*gpu.CuptiKernelStatsEvent)(unsafe.Pointer(&rec.RawSample[0]))
-				name := rec.RawSample[unsafe.Sizeof(gpu.CuptiKernelStatsEvent{}):]
-				if idx := bytes.IndexByte(name, 0); idx >= 0 {
-					name = name[:idx]
-				}
+				// Pointer from shims with stable names, inline copy from older ones.
+				name := gpu.KernelStatsName(ev,
+					rec.RawSample[unsafe.Sizeof(gpu.CuptiKernelStatsEvent{}):]).String()
 				stats = append(stats, *ev)
-				statsNames = append(statsNames, string(name))
-				t.Logf("Received kernel_stats event: pid=%d seq=%d dev=%d stream=%d execs=%d total_ns=%d kernel=%s",
-					ev.Pid, ev.Seq, ev.DeviceID, ev.StreamID, ev.Executions, ev.TotalNs, name)
+				statsNames = append(statsNames, name)
+				t.Logf("Received kernel_stats event: pid=%d seq=%d dev=%d stream=%d execs=%d total_ns=%d name_ptr=%#x kernel=%s",
+					ev.Pid, ev.Seq, ev.DeviceID, ev.StreamID, ev.Executions, ev.TotalNs, ev.NamePtr, name)
 				if done() {
 					goto nextAttempt
 				}
@@ -269,9 +269,11 @@ func runEndToEnd(t *testing.T, multiProbe bool) {
 				continue
 			}
 			events = append(events, *ev)
+			// Resolve while the producer is alive, as the agent's reader does.
+			name := gpu.ResolveKernelName(libpf.PID(ev.Pid), ev.NamePtr).String()
+			eventNames = append(eventNames, name)
 			t.Logf("Received kernel event: pid=%d id=%d dev=%d stream=%d kernel=%s",
-				ev.Pid, ev.Id, ev.Dev, ev.Stream,
-				string(ev.KernelName[:bytes.IndexByte(ev.KernelName[:], 0)]))
+				ev.Pid, ev.Id, ev.Dev, ev.Stream, name)
 			if done() {
 				goto nextAttempt
 			}
@@ -287,13 +289,9 @@ func runEndToEnd(t *testing.T, multiProbe bool) {
 
 	// Verify at least one event matches our simulated kernel.
 	found := false
-	for _, ev := range events {
-		nameBytes := ev.KernelName[:]
-		if idx := bytes.IndexByte(nameBytes, 0); idx >= 0 {
-			nameBytes = nameBytes[:idx]
-		}
+	for i, ev := range events {
 		if ev.Id == 42 && ev.Dev == 0 && ev.Stream == 7 &&
-			string(nameBytes) == "testKernel" {
+			eventNames[i] == "testKernel" {
 			found = true
 			break
 		}

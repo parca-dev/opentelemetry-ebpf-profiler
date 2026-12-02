@@ -35,8 +35,9 @@ func cSimulateStreamSync(correlationID, blockUs uint32) {
 }
 
 func cSimulateBufferCompletion(correlationID, deviceID, streamID uint32, kernelName string) {
+	// Never freed: like real CUPTI, the name must outlive the record, because
+	// the agent reads it from process memory after the probe fires.
 	cName := C.CString(kernelName)
-	defer C.free(unsafe.Pointer(cName))
 	C.simulate_buffer_completion(C.uint32_t(correlationID), C.uint32_t(deviceID),
 		C.uint32_t(streamID), cName)
 }
