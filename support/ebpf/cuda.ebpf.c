@@ -1093,27 +1093,29 @@ static EBPF_INLINE int process_kernel_stats_chunk(struct pt_regs *ctx)
       evt->stream_id  = ent->stream_id;
       evt->executions = ent->executions;
       evt->total_ns   = ent->total_ns;
+
+      // len counts the kernel_name bytes sent, NUL included.
+      u64 len = 1;
       if (stable_names) {
+        // CUPTI's own name pointer: the agent resolves it, no string read.
         evt->name_ptr       = ent->name_ptr;
         evt->kernel_name[0] = '\0';
-        bpf_ringbuf_output(
-          &cupti_events, evt, __builtin_offsetof(struct kernel_stats_event, kernel_name) + 1, 0);
-        continue;
-      }
-      evt->name_ptr = 0;
-      long read     = 0;
-      if (ent->name_ptr) {
-        read = bpf_probe_read_user_str(
-          evt->kernel_name, sizeof(evt->kernel_name), (void *)ent->name_ptr);
-      }
-      u64 len = 1;
-      if (read > 0) {
-        len = (u64)read;
       } else {
-        evt->kernel_name[0] = '\0';
-      }
-      if (len > MAX_KERNEL_NAME_LEN) {
-        len = MAX_KERNEL_NAME_LEN;
+        // A copy freed when the probe returns: read it now.
+        evt->name_ptr = 0;
+        long read     = 0;
+        if (ent->name_ptr) {
+          read = bpf_probe_read_user_str(
+            evt->kernel_name, sizeof(evt->kernel_name), (void *)ent->name_ptr);
+        }
+        if (read > 0) {
+          len = (u64)read;
+        } else {
+          evt->kernel_name[0] = '\0';
+        }
+        if (len > MAX_KERNEL_NAME_LEN) {
+          len = MAX_KERNEL_NAME_LEN;
+        }
       }
       bpf_ringbuf_output(
         &cupti_events, evt, __builtin_offsetof(struct kernel_stats_event, kernel_name) + len, 0);
