@@ -36,9 +36,11 @@ const (
 	// firstReadLen covers almost every name in one syscall.
 	firstReadLen = 512
 	// maxNamesPerPID bounds a process's cache. Names are per function per
-	// module load, so this is only reached by processes that keep reloading
-	// modules; the cache then starts over.
-	maxNamesPerPID = 1 << 16
+	// module load (activity and PC sampling each have their own pointer), so
+	// only processes with very many kernels, or that keep reloading modules,
+	// reach it. The pid's cache is then cleared and refills from process
+	// memory as names are seen again.
+	maxNamesPerPID = 4096
 )
 
 type pidKernelNames struct {
