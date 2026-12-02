@@ -2418,5 +2418,12 @@
     "name": "CUPTIEventsRingbufFull",
     "field": "cuda.errors.ringbuf_full",
     "id": 331
+  },
+  {
+    "description": "Number of failed reads of a CUDA kernel name from process memory (name reported empty)",
+    "type": "counter",
+    "name": "CudaKernelNameReadErrors",
+    "field": "cuda.errors.kernel_name_read",
+    "id": 332
   }
 ]

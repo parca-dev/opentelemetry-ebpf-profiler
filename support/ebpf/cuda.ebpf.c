@@ -109,7 +109,6 @@ int BPF_USDT(cuda_blocking_call, u64 start_ns, u64 end_ns, s32 cbid, u32 device_
 #define EVENT_TYPE_LOG               13
 
 #define MAX_KERNEL_NAME_LEN   256
-#define MAX_FUNC_NAME_LEN     128
 #define MAX_ERROR_MSG_LEN     256
 #define MAX_ERROR_COMP_LEN    64
 #define MAX_LOG_MSG_LEN       256
@@ -128,7 +127,10 @@ struct kernel_event {
   u32 device_id;
   u32 stream_id;
   u32 graph_id;
-  char kernel_name[MAX_KERNEL_NAME_LEN];
+  // User-space address of the kernel's mangled name (CUpti_ActivityKernel.name).
+  // CUPTI strdup's each name once per function load and never frees it, so the
+  // agent reads it from process memory and caches it per (pid, name_ptr).
+  u64 name_ptr;
 };
 
 struct cubin_event {
@@ -187,9 +189,10 @@ struct gpu_config_event {
 // naturally aligned, so the layout matches a plain Go struct with the same
 // fields.
 //
-// The data.size, data._pc_pad, data.function_name_ptr, data.stall_reason_ptr
-// fields are unused by the Go consumer but ride along.  data.function_index is
-// surfaced for logging/correlation only.
+// The data.size, data._pc_pad and data.stall_reason_ptr fields are unused by
+// the Go consumer but ride along.  data.function_name_ptr is resolved by the
+// agent from process memory (CUPTI interns the name per function and never
+// frees it).  data.function_index is surfaced for logging/correlation only.
 struct pc_sample_event {
   u32 event_type; // = EVENT_TYPE_PC_SAMPLE
   u32 pid;
@@ -198,7 +201,6 @@ struct pc_sample_event {
   // Device the collecting CUcontext is bound to (fixed for its lifetime).
   // Was 8-byte alignment padding; repurposed since the size/alignment match.
   u32 device_id;
-  char function_name[MAX_FUNC_NAME_LEN];
   struct cupti_stall_reason stall_reasons[MAX_STALL_REASONS];
 };
 
@@ -250,6 +252,11 @@ struct nvtx_event {
 // kernel_stats_event carries one (device, stream, kernel) delta from a
 // parcagpu kernel_stats firing, with that firing's header copied in so each
 // ringbuf record stands alone. Submitted truncated after the name's NUL.
+//
+// Shims that set KERNEL_STATS_FLAG_STABLE_NAMES pass CUPTI's own (never freed)
+// name pointer: it goes out in name_ptr for the agent to resolve, and
+// kernel_name is empty. Older shims pass a copy freed when the probe returns,
+// so the name is read here into kernel_name and name_ptr is 0.
 struct kernel_stats_event {
   u32 event_type; // = EVENT_TYPE_KERNEL_STATS
   u32 pid;
@@ -261,6 +268,7 @@ struct kernel_stats_event {
   u32 _pad;
   u64 executions;
   u64 total_ns;
+  u64 name_ptr;
   char kernel_name[MAX_KERNEL_NAME_LEN];
 };
 
@@ -424,9 +432,8 @@ int BPF_USDT(
   u64 graph_node_id,
   u64 name_ptr)
 {
-  u64 pid_tgid     = bpf_get_current_pid_tgid();
-  u32 pid          = pid_tgid >> 32;
-  const char *name = (const char *)name_ptr;
+  u64 pid_tgid = bpf_get_current_pid_tgid();
+  u32 pid      = pid_tgid >> 32;
 
   struct kernel_event *evt = bpf_ringbuf_reserve(&cupti_events, sizeof(*evt), 0);
   if (!evt) {
@@ -443,13 +450,7 @@ int BPF_USDT(
   evt->stream_id      = stream_id;
   evt->graph_id       = graph_id;
 
-  long chars = bpf_probe_read_user_str((char *)&evt->kernel_name, sizeof(evt->kernel_name), name);
-  if (chars <= 0) {
-    evt->kernel_name[0] = 'e';
-    evt->kernel_name[1] = 'r';
-    evt->kernel_name[2] = 'r';
-    evt->kernel_name[3] = '\0';
-  }
+  evt->name_ptr = name_ptr;
 
   DEBUG_PRINT("cuda_kernel_exec: pid=%u corr_id=%u dev=%u", pid, correlation_id, device_id);
 
@@ -530,15 +531,7 @@ process_activity_chunk(struct pt_regs *ctx, u64 ptrs_base, u32 num_activities, u
       evt->stream_id      = rec->stream_id;
       evt->graph_id       = rec->graph_id;
 
-      const char *name = (const char *)rec->name_ptr;
-      long chars =
-        bpf_probe_read_user_str((char *)&evt->kernel_name, sizeof(evt->kernel_name), name);
-      if (chars <= 0) {
-        evt->kernel_name[0] = 'e';
-        evt->kernel_name[1] = 'r';
-        evt->kernel_name[2] = 'r';
-        evt->kernel_name[3] = '\0';
-      }
+      evt->name_ptr = rec->name_ptr;
 
       DEBUG_PRINT(
         "cuda_activity_batch: corr_id=%u kind=%u dev=%u",
@@ -874,19 +867,6 @@ static EBPF_INLINE int process_pc_sample_chunk(
       evt->pid        = pid;
       evt->device_id  = device_id;
 
-      // bpf_probe_read_user_str returns -EFAULT on a NULL ptr without zeroing
-      // the destination, and ringbuf-reserved memory isn't pre-zeroed.  Pre-
-      // write '\0' so the buffer is sane on either path.
-      evt->function_name[0] = '\0';
-      if (
-        bpf_probe_read_user_str(
-          evt->function_name, sizeof(evt->function_name), (void *)evt->data.function_name_ptr) <
-        0) {
-        bpf_ringbuf_discard(evt, 0);
-        err = PC_SAMPLE_ERR_PROBE_READ;
-        goto err_exit;
-      }
-
       // No clamp on stall_reason_count — the Go consumer already clamps to
       // MAX_STALL_REASONS and the fixed-size copy below caps what's actually
       // readable to MAX_STALL_REASONS entries regardless of the count value.
@@ -1081,6 +1061,7 @@ static EBPF_INLINE int process_kernel_stats_chunk(struct pt_regs *ctx)
   evt->end_ns     = hdr.end_ns;
   evt->seq        = hdr.seq;
   evt->_pad       = 0;
+  bool stable_names = (hdr.flags & KERNEL_STATS_FLAG_STABLE_NAMES) != 0;
 
   u32 end = count;
   if (end > start_offset + BPF_KS_BATCH_LIMIT) {
@@ -1111,7 +1092,15 @@ static EBPF_INLINE int process_kernel_stats_chunk(struct pt_regs *ctx)
       evt->stream_id  = ent->stream_id;
       evt->executions = ent->executions;
       evt->total_ns   = ent->total_ns;
-      long read       = 0;
+      if (stable_names) {
+        evt->name_ptr       = ent->name_ptr;
+        evt->kernel_name[0] = '\0';
+        bpf_ringbuf_output(
+          &cupti_events, evt, __builtin_offsetof(struct kernel_stats_event, kernel_name) + 1, 0);
+        continue;
+      }
+      evt->name_ptr = 0;
+      long read     = 0;
       if (ent->name_ptr) {
         read = bpf_probe_read_user_str(
           evt->kernel_name, sizeof(evt->kernel_name), (void *)ent->name_ptr);

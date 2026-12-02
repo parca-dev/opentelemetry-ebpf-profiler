@@ -764,6 +764,9 @@ const (
 	// Number of cupti_events ringbuf reserve failures (GPU events dropped)
 	IDCUPTIEventsRingbufFull = 331
 
+	// Number of failed reads of a CUDA kernel name from process memory (name reported empty)
+	IDCudaKernelNameReadErrors = 332
+
 	// max number of ID values, keep this as *last entry*
-	IDMax = 332
+	IDMax = 333
 )

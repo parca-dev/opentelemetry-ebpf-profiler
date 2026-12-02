@@ -147,17 +147,16 @@ func TestAddTraceAndTimes(t *testing.T) {
 	assert.Empty(t, finished, "no timing yet, should produce no outputs")
 
 	// Now timing arrives.
-	kernelName := [256]byte{}
-	copy(kernelName[:], "_Z9myKernelPfS_i")
+	kernelName := gpu.FakeKernelNamePtr(pid, "_Z9myKernelPfS_i")
 
 	events := []gpu.CuptiKernelEvent{{
-		Pid:        uint32(pid),
-		Id:         100,
-		Start:      1000,
-		End:        2000,
-		Dev:        0,
-		Stream:     7,
-		KernelName: kernelName,
+		Pid:     uint32(pid),
+		Id:      100,
+		Start:   1000,
+		End:     2000,
+		Dev:     0,
+		Stream:  7,
+		NamePtr: kernelName,
 	}}
 
 	outputs := gpu.AddTimes(events)
@@ -205,10 +204,8 @@ func TestAddTimesMultiPIDBatch(t *testing.T) {
 	traceB := makeSymbolizedTrace(0, 1, corrIDB, 1)
 	assert.Empty(t, gpu.InterceptTrace(traceB, &samples.TraceEventMeta{PID: pidB}))
 
-	kernelName := func(name string) [256]byte {
-		var kn [256]byte
-		copy(kn[:], name)
-		return kn
+	kernelName := func(pid libpf.PID, name string) uint64 {
+		return gpu.FakeKernelNamePtr(pid, name)
 	}
 
 	// Order matters: pidC events lead the batch (no fixer yet, so AddTimes
@@ -217,10 +214,10 @@ func TestAddTimesMultiPIDBatch(t *testing.T) {
 	// while pidA's fixer is still locked, so they must be deferred rather
 	// than dropped or merged into pidA's bulk pass.
 	events := []gpu.CuptiKernelEvent{
-		{Pid: uint32(pidC), Id: corrIDC1, KernelName: kernelName("orphanKernel1")},
-		{Pid: uint32(pidA), Id: corrIDA, Start: 1000, End: 1500, KernelName: kernelName("kernelA")},
-		{Pid: uint32(pidB), Id: corrIDB, Start: 2000, End: 2800, KernelName: kernelName("kernelB")},
-		{Pid: uint32(pidC), Id: corrIDC2, KernelName: kernelName("orphanKernel2")},
+		{Pid: uint32(pidC), Id: corrIDC1, NamePtr: kernelName(pidC, "orphanKernel1")},
+		{Pid: uint32(pidA), Id: corrIDA, Start: 1000, End: 1500, NamePtr: kernelName(pidA, "kernelA")},
+		{Pid: uint32(pidB), Id: corrIDB, Start: 2000, End: 2800, NamePtr: kernelName(pidB, "kernelB")},
+		{Pid: uint32(pidC), Id: corrIDC2, NamePtr: kernelName(pidC, "orphanKernel2")},
 	}
 
 	outputs := gpu.AddTimes(events)
@@ -248,16 +245,15 @@ func TestAddTimeThenTrace(t *testing.T) {
 	t.Cleanup(func() { gpu.UnregisterTestFixer(pid) })
 
 	// Simulate: timing arrives first, trace arrives second.
-	kernelName := [256]byte{}
-	copy(kernelName[:], "_Z6squarePfS_")
+	kernelName := gpu.FakeKernelNamePtr(pid, "_Z6squarePfS_")
 
 	events := []gpu.CuptiKernelEvent{{
-		Pid:        uint32(pid),
-		Id:         200,
-		Start:      5000,
-		End:        8000,
-		Dev:        1,
-		KernelName: kernelName,
+		Pid:     uint32(pid),
+		Id:      200,
+		Start:   5000,
+		End:     8000,
+		Dev:     1,
+		NamePtr: kernelName,
 	}}
 
 	// Timing arrives first -> stored, no outputs.
@@ -302,14 +298,13 @@ func TestCachedTemplateWithDifferentCorrelationIDs(t *testing.T) {
 		assert.Empty(t, gpu.InterceptTrace(trace, meta),
 			"trace arrives first, no early-complete outputs expected")
 
-		kn := [256]byte{}
-		copy(kn[:], tc.kernelName)
+		kn := gpu.FakeKernelNamePtr(pid, tc.kernelName)
 		outputs := gpu.AddTimes([]gpu.CuptiKernelEvent{{
-			Pid:        uint32(pid),
-			Id:         tc.corrID,
-			Start:      0,
-			End:        uint64(tc.offTime),
-			KernelName: kn,
+			Pid:     uint32(pid),
+			Id:      tc.corrID,
+			Start:   0,
+			End:     uint64(tc.offTime),
+			NamePtr: kn,
 		}})
 		require.Len(t, outputs, 1, "corrID %d should produce one output", tc.corrID)
 
@@ -337,15 +332,14 @@ func TestCUDAFrameIdxNonZero(t *testing.T) {
 	// Trace first, timing second.
 	assert.Empty(t, gpu.InterceptTrace(trace, meta))
 
-	kernelName := [256]byte{}
-	copy(kernelName[:], "_Z4testv")
+	kernelName := gpu.FakeKernelNamePtr(pid, "_Z4testv")
 
 	outputs := gpu.AddTimes([]gpu.CuptiKernelEvent{{
-		Pid:        uint32(pid),
-		Id:         400,
-		Start:      0,
-		End:        500,
-		KernelName: kernelName,
+		Pid:     uint32(pid),
+		Id:      400,
+		Start:   0,
+		End:     500,
+		NamePtr: kernelName,
 	}})
 	require.Len(t, outputs, 1)
 
