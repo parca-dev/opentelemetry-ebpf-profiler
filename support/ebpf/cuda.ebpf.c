@@ -1061,6 +1061,7 @@ static EBPF_INLINE int process_kernel_stats_chunk(struct pt_regs *ctx)
   evt->end_ns     = hdr.end_ns;
   evt->seq        = hdr.seq;
   evt->_pad       = 0;
+
   bool stable_names = (hdr.flags & KERNEL_STATS_FLAG_STABLE_NAMES) != 0;
 
   u32 end = count;
