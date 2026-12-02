@@ -8,9 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"golang.org/x/sys/unix"
-
 	"go.opentelemetry.io/ebpf-profiler/libpf"
+	"go.opentelemetry.io/ebpf-profiler/remotememory"
 )
 
 // Kernel names reach us as user-space pointers: CuptiKernelEvent.NamePtr
@@ -66,17 +65,16 @@ func stopKernelNames(pid libpf.PID) {
 	kernelNames.Delete(pid)
 }
 
-// readProcessMemory is swapped out by tests.
+// readProcessMemory reads with process_vm_readv (unsupported off Linux). A
+// read that runs into an unmapped page returns the bytes before it along with
+// an error. Swapped out by tests.
 var readProcessMemory = func(pid libpf.PID, addr uint64, buf []byte) (int, error) {
-	local := []unix.Iovec{{Base: &buf[0]}}
-	local[0].SetLen(len(buf))
-	remote := []unix.RemoteIovec{{Base: uintptr(addr), Len: len(buf)}}
-	return unix.ProcessVMReadv(int(pid), local, remote, 0)
+	return remotememory.NewProcessVirtualMemory(pid).ReadAt(buf, int64(addr))
 }
 
 // readKernelName reads the NUL-terminated string at addr in pid. A read that
-// crosses into an unmapped page returns what preceded it, so a short read
-// that already holds the NUL is fine.
+// crosses into an unmapped page returns what preceded it (and an error), so a
+// short read that already holds the NUL is fine.
 func readKernelName(pid libpf.PID, addr uint64) (string, bool) {
 	buf := make([]byte, firstReadLen)
 	for {
