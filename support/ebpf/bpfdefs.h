@@ -140,6 +140,9 @@ static u64 (*bpf_ktime_get_boot_ns)(void)               = (void *)BPF_FUNC_ktime
 static u64 (*bpf_get_current_pid_tgid)(void)            = (void *)BPF_FUNC_get_current_pid_tgid;
 static long (*bpf_get_ns_current_pid_tgid)(u64 dev, u64 ino, void *info, u32 size) = (void *)
   BPF_FUNC_get_ns_current_pid_tgid;
+// bpf_get_attach_cookie is used by github.com/parca-dev/usdt's usdt_args.h. It
+// is available to uprobes since Linux 5.15.
+static long (*bpf_get_attach_cookie)(void *ctx) = (void *)BPF_FUNC_get_attach_cookie;
 static int (*bpf_get_current_comm)(void *buf, int buf_size)  = (void *)BPF_FUNC_get_current_comm;
 static u64 (*bpf_get_current_task)(void)                     = (void *)BPF_FUNC_get_current_task;
 static struct task_struct *(*bpf_get_current_task_btf)(void) = (void *)

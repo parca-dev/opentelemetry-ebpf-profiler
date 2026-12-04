@@ -765,7 +765,7 @@ func loadAllMaps(coll *cebpf.CollectionSpec, cfg *Config,
 	noPrealloc := probeNoPrealloc()
 
 	for mapName, mapSpec := range coll.Maps {
-		if mapName == "sched_times" || mapName == "usdt_specs" || mapName == "ext_probe_value" {
+		if mapName == "sched_times" || mapName == "__bpf_usdt_specs" || mapName == "ext_probe_value" {
 			// Probe-owned maps are created by their consuming probes on demand.
 			continue
 		}

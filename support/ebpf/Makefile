@@ -29,13 +29,28 @@ else
 TARGET_FLAGS = -target x86_64-linux-gnu
 endif
 
+# Resolve the parca-dev/usdt module's ebpf/ headers (usdt_defs.h,
+# usdt_args.h) via the Go module cache, honoring any `replace` directive in
+# go.mod, so they stay in sync with the Go package of the same version.
+#
+# Lazy assignment (`=`, not `:=`): only computed when a compile rule expands
+# FLAGS, so `clean`/`format`/`lint` don't trigger it. `go mod download` runs
+# first because `go list -m -f '{{.Dir}}'` does not download on a cold cache.
+USDT_HEADERS = $(shell cd $(CURDIR)/../.. && \
+	go mod download github.com/parca-dev/usdt >/dev/null && \
+	go list -m -f '{{.Dir}}' github.com/parca-dev/usdt)/ebpf
+
 # Use -g to generate the btf section in the resulting binary.
+#
+# The module cache path of USDT_HEADERS differs between machines, so it is
+# remapped like $(CURDIR) to keep the BTF in the linked blob reproducible.
 FLAGS=$(TARGET_FLAGS) -g \
 	-fno-jump-tables \
 	-nostdlib \
 	-nostdinc \
 	-ffreestanding \
 	-O2 -emit-llvm -c $< \
+	-isystem $(USDT_HEADERS) \
 	-Wall -Wextra -Werror \
 	-Wno-address-of-packed-member \
 	-Wno-unused-label \
@@ -44,7 +59,9 @@ FLAGS=$(TARGET_FLAGS) -g \
 	-D__SOURCE_DATE_EPOCH__=0 \
 	-std=gnu17 \
 	-Xclang -fdebug-prefix-map=$(CURDIR)=$(REPRODUCIBLE_PREFIX) \
-	-Xclang -fmacro-prefix-map=$(CURDIR)=$(REPRODUCIBLE_PREFIX)
+	-Xclang -fmacro-prefix-map=$(CURDIR)=$(REPRODUCIBLE_PREFIX) \
+	-Xclang -fdebug-prefix-map=$(USDT_HEADERS)=usdt \
+	-Xclang -fmacro-prefix-map=$(USDT_HEADERS)=usdt
 
 SRCS := $(wildcard *.ebpf.c)
 OBJS := $(SRCS:.c=.$(TARGET_ARCH).o)

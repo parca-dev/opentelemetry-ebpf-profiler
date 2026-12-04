@@ -8,9 +8,9 @@
 //
 // Probe:     alloc(void *user, uint64_t size, uint64_t weighted_bytes)
 //
-// This program is attached PID-scoped from userspace by the `usdt`
-// package once per (process, probe site) discovered via .note.stapsdt
-// scanning.
+// This program is attached PID-scoped from userspace by the heap probe
+// once per (process, probe site) discovered via .note.stapsdt scanning.
+// Arguments are decoded with github.com/parca-dev/usdt's usdt_args.h.
 //
 #include "bpfdefs.h"
 #include "tracemgmt.h"
@@ -38,17 +38,13 @@ int uprobe_heap_alloc(struct pt_regs *ctx)
     return 0;
   }
 
-  USDTSpec *spec = bpf_usdt_spec(ctx, pid);
-  if (!spec) {
-    return 0;
-  }
-
-  u64 user           = 0;
-  u64 size           = 0;
-  u64 weighted_bytes = 0;
+  // The spec ID in the attach cookie selects this site's argument locations.
+  long user           = 0;
+  long size           = 0;
+  long weighted_bytes = 0;
   if (
-    bpf_usdt_arg(ctx, spec, 0, &user) || bpf_usdt_arg(ctx, spec, 1, &size) ||
-    bpf_usdt_arg(ctx, spec, 2, &weighted_bytes)) {
+    bpf_usdt_arg(ctx, 0, &user) || bpf_usdt_arg(ctx, 1, &size) ||
+    bpf_usdt_arg(ctx, 2, &weighted_bytes)) {
     return 0;
   }
 
@@ -67,9 +63,9 @@ int uprobe_heap_alloc(struct pt_regs *ctx)
   if (!values) {
     return 0;
   }
-  values[0] = weighted_bytes;
-  values[1] = user;
-  values[2] = size;
+  values[0] = (u64)weighted_bytes;
+  values[1] = (u64)user;
+  values[2] = (u64)size;
 
   // Deliberately not capturing kernel frames here: this is a uprobe, so
   // the process is executing user-space code at the point of the trap, not

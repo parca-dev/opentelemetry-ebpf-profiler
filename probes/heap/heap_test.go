@@ -13,7 +13,6 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/process"
 	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
-	"go.opentelemetry.io/ebpf-profiler/support"
 )
 
 func newTestProbe(t *testing.T) *Probe {
@@ -85,13 +84,9 @@ func TestDetachDoesNotBlockUnloadWhileClosingLink(t *testing.T) {
 		release: make(chan struct{}),
 	}
 	probe.attachments[pid] = map[attachmentKey]*attachment{
-		key: {
-			lnk: lnk,
-			specKeys: map[support.USDTSpecKey]libpf.Void{
-				{Pid: uint32(pid), Address: 42}: {},
-			},
-		},
+		key: {lnk: lnk, specID: 1},
 	}
+	probe.specIDs[1] = libpf.Void{}
 
 	detachDone := make(chan struct{})
 	go func() {
@@ -145,11 +140,9 @@ func TestPendingAttachmentCleanup(t *testing.T) {
 			pid := libpf.PID(123)
 			key := attachmentKey{name: "alloc", offset: 42}
 			probe.attachments[pid] = map[attachmentKey]*attachment{
-				key: {specKeys: map[support.USDTSpecKey]libpf.Void{
-					{Pid: uint32(pid), Address: 42}: {},
-					{Pid: uint32(pid), Address: 84}: {},
-				}},
+				key: {specID: 7},
 			}
+			probe.specIDs[7] = libpf.Void{}
 
 			if err := cleanup(probe, pid); err != nil {
 				t.Fatalf("cleanup returned %v", err)
@@ -157,7 +150,29 @@ func TestPendingAttachmentCleanup(t *testing.T) {
 			if _, ok := probe.attachments[pid]; ok {
 				t.Fatal("pending attachment was not removed")
 			}
+			if len(probe.specIDs) != 0 {
+				t.Fatalf("spec IDs still reserved: %v", probe.specIDs)
+			}
 		})
+	}
+}
+
+func TestAllocSpecIDSkipsZeroAndUsedIDs(t *testing.T) {
+	probe := newTestProbe(t)
+	probe.nextSpecID = math.MaxUint32 - 1
+	probe.specIDs[math.MaxUint32] = libpf.Void{}
+	probe.specIDs[1] = libpf.Void{}
+
+	got, err := probe.allocSpecID()
+	if err != nil {
+		t.Fatalf("allocSpecID() returned %v", err)
+	}
+	// MaxUint32 is in use, 0 means "no spec" to eBPF, and 1 is in use.
+	if got != 2 {
+		t.Fatalf("allocSpecID() = %d, want 2", got)
+	}
+	if _, ok := probe.specIDs[2]; !ok {
+		t.Fatal("allocSpecID() did not reserve the returned ID")
 	}
 }
 

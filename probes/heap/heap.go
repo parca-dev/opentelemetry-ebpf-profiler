@@ -15,6 +15,7 @@ import (
 
 	cebpf "github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	parcausdt "github.com/parca-dev/usdt"
 
 	"go.opentelemetry.io/ebpf-profiler/internal/log"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
@@ -24,7 +25,6 @@ import (
 	pm "go.opentelemetry.io/ebpf-profiler/processmanager"
 	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 	"go.opentelemetry.io/ebpf-profiler/rlimit"
-	"go.opentelemetry.io/ebpf-profiler/support"
 	"go.opentelemetry.io/ebpf-profiler/tracer"
 	"go.opentelemetry.io/ebpf-profiler/usdt"
 	"go.opentelemetry.io/ebpf-profiler/util"
@@ -34,6 +34,8 @@ const (
 	heapProbeProvider = "otel_memory"
 	allocProgName     = "uprobe_heap_alloc"
 	allocOriginVar    = "origin_id_heap_alloc"
+	// usdtSpecsMap is the spec map that parca-dev/usdt's usdt_args.h reads.
+	usdtSpecsMap = "__bpf_usdt_specs"
 )
 
 // attachmentKey identifies one uprobe link within a single process. It is
@@ -56,8 +58,10 @@ func attachmentKeyFor(mapping *process.RawMapping, name string, offset uint64) a
 }
 
 type attachment struct {
-	lnk       io.Closer
-	specKeys  map[support.USDTSpecKey]libpf.Void
+	lnk io.Closer
+	// specID keys this site's arguments in the spec map and is passed to the
+	// uprobe in its attach cookie.
+	specID    uint32
 	detaching bool
 }
 
@@ -71,6 +75,9 @@ type Probe struct {
 	mu          sync.Mutex
 	unloaded    bool
 	attachments map[libpf.PID]map[attachmentKey]*attachment
+	// specIDs holds the spec IDs in use; nextSpecID is the last one handed out.
+	specIDs    map[uint32]libpf.Void
+	nextSpecID uint32
 
 	// originAlloc is the dynamically-assigned origin ID for heap allocations.
 	originAlloc uint16
@@ -83,6 +90,7 @@ func New(cfg Config) (*Probe, error) {
 	}
 	return &Probe{
 		attachments:    make(map[libpf.PID]map[attachmentKey]*attachment),
+		specIDs:        make(map[uint32]libpf.Void),
 		mapScaleFactor: cfg.MapScaleFactor,
 	}, nil
 }
@@ -159,7 +167,7 @@ func (hp *Probe) Load(_ context.Context, reg tracer.ProbeRegistrar,
 
 	// Load eBPF programs via ProbeContext.
 	coll, err := pctx.CollectionSpecWith(
-		[]string{"usdt_specs"},
+		[]string{usdtSpecsMap},
 		[]string{allocProgName},
 		[]string{allocOriginVar},
 	)
@@ -167,7 +175,7 @@ func (hp *Probe) Load(_ context.Context, reg tracer.ProbeRegistrar,
 		return fmt.Errorf("building collection spec: %w", err)
 	}
 	// Probe-owned maps bypass the tracer's normal map-size adaptation.
-	coll.Maps["usdt_specs"].MaxEntries <<= uint32(hp.mapScaleFactor)
+	coll.Maps[usdtSpecsMap].MaxEntries <<= uint32(hp.mapScaleFactor)
 
 	// Set origin ID in RODATA so the eBPF program emits the correct value.
 	if v, ok := coll.Variables[allocOriginVar]; ok {
@@ -182,9 +190,9 @@ func (hp *Probe) Load(_ context.Context, reg tracer.ProbeRegistrar,
 	}
 	defer restoreRlimit()
 
-	specMap, err := cebpf.NewMap(coll.Maps["usdt_specs"])
+	specMap, err := cebpf.NewMap(coll.Maps[usdtSpecsMap])
 	if err != nil {
-		return fmt.Errorf("creating usdt_specs map: %w", err)
+		return fmt.Errorf("creating USDT spec map: %w", err)
 	}
 
 	// Everything created from here on is owned by Load until it returns
@@ -203,7 +211,7 @@ func (hp *Probe) Load(_ context.Context, reg tracer.ProbeRegistrar,
 		_ = specMap.Close()
 	}()
 
-	if err := pctx.RewriteMaps(coll, map[string]*cebpf.Map{"usdt_specs": specMap}); err != nil {
+	if err := pctx.RewriteMaps(coll, map[string]*cebpf.Map{usdtSpecsMap: specMap}); err != nil {
 		return fmt.Errorf("rewriting maps: %w", err)
 	}
 
@@ -258,14 +266,13 @@ func (hp *Probe) Attach(pr process.Process, mapping *process.RawMapping,
 	}
 
 	// Filter to our provider and probe names, and to sites contained in this
-	// mapping. Discovery returns every site in the backing ELF, while runtime
-	// addresses are specific to each process mapping.
+	// mapping. Discovery returns every site in the backing ELF, so this keeps
+	// each site attached from the mapping that contains it.
 	type candidate struct {
-		key     attachmentKey
-		point   usdt.AttachmentPoint
-		prog    *cebpf.Program
-		specKey support.USDTSpecKey
-		spec    support.USDTSpec
+		key   attachmentKey
+		point usdt.AttachmentPoint
+		prog  *cebpf.Program
+		spec  *parcausdt.Spec
 	}
 	candidates := make([]candidate, 0, len(points))
 	for _, point := range points {
@@ -276,10 +283,7 @@ func (hp *Probe) Attach(pr process.Process, mapping *process.RawMapping,
 		if !ok {
 			continue
 		}
-		// USDT notes identify sites by file offset, while the spec map is keyed by
-		// the runtime PC. Ignore sites that belong to another mapping of this ELF.
-		virtualAddress, contained := probeVirtualAddress(mapping, point.Location)
-		if !contained {
+		if _, contained := probeVirtualAddress(mapping, point.Location); !contained {
 			continue
 		}
 		spec, err := parseAllocSpec(point)
@@ -289,24 +293,14 @@ func (hp *Probe) Attach(pr process.Process, mapping *process.RawMapping,
 			continue
 		}
 		key := attachmentKeyFor(mapping, point.Name, point.Location)
-		// ProcessManager PIDs originate from the translated pid_events path,
-		// matching get_pid_tgid_leader() in the firing BPF program.
-		specKey := support.USDTSpecKey{
-			Pid:     uint32(pid),
-			Address: virtualAddress,
-		}
-		// This pre-check avoids reopening an already registered site in the common
+		// This pre-check avoids reopening an already attached site in the common
 		// case. The locked check in the attachment loop remains authoritative.
 		hp.mu.Lock()
-		attached := hp.attachments[pid][key]
-		registered := false
-		if attached != nil {
-			_, registered = attached.specKeys[specKey]
-		}
+		attached := hp.attachments[pid][key] != nil
 		hp.mu.Unlock()
-		if !registered {
+		if !attached {
 			candidates = append(candidates, candidate{
-				key: key, point: point, prog: prog, specKey: specKey, spec: spec,
+				key: key, point: point, prog: prog, spec: spec,
 			})
 		}
 	}
@@ -332,57 +326,40 @@ func (hp *Probe) Attach(pr process.Process, mapping *process.RawMapping,
 		return fmt.Errorf("open mapping %s as executable: %w", mapping.Path, err)
 	}
 
-	// Reserve each site and register its argument layout before attaching the
-	// uprobe. Multiple mappings of the same file share one PID-scoped link but
-	// each runtime address gets its own specification.
+	// Reserve each site and register its argument layout under a fresh spec ID
+	// before attaching the uprobe, which carries that ID in its cookie.
 	for _, candidate := range candidates {
 		hp.mu.Lock()
 		if hp.unloaded {
 			hp.mu.Unlock()
 			return nil
 		}
-		attached := hp.attachments[pid][candidate.key]
-		if attached != nil {
-			if attached.detaching {
-				hp.mu.Unlock()
-				log.Warnf("heap probe: skip mapping for detaching %s:%s PID %d at address %#x",
-					candidate.point.Provider, candidate.point.Name, pid,
-					candidate.specKey.Address)
-				continue
-			}
-			if _, exists := attached.specKeys[candidate.specKey]; exists {
-				hp.mu.Unlock()
-				continue
-			}
-			if err := hp.usdtSpecs.Put(candidate.specKey, candidate.spec); err != nil {
-				hp.mu.Unlock()
-				metrics.Add(metrics.IDUSDTSpecsUpdate, 1)
-				log.Warnf("heap probe: register arguments for %s:%s PID %d at address %#x: %v",
-					candidate.point.Provider, candidate.point.Name, pid,
-					candidate.specKey.Address, err)
-				continue
-			}
-			attached.specKeys[candidate.specKey] = libpf.Void{}
-			hp.mu.Unlock()
+		if hp.attachments[pid][candidate.key] != nil {
 			// In some cases, e.g. with dlmopen, a library may be mapped in multiple
 			// times. A PID-scoped uprobe is registered by inode and file offset, so
-			// the existing link fires for every mapping of that site in this process.
+			// the existing link and its spec already cover every mapping of the site.
+			hp.mu.Unlock()
 			continue
 		}
-		if err := hp.usdtSpecs.Put(candidate.specKey, candidate.spec); err != nil {
+		specID, err := hp.allocSpecID()
+		if err == nil {
+			err = hp.usdtSpecs.Put(specID, parcausdt.SpecToBytes(candidate.spec))
+			if err != nil {
+				delete(hp.specIDs, specID)
+			}
+		}
+		if err != nil {
 			hp.mu.Unlock()
 			metrics.Add(metrics.IDUSDTSpecsUpdate, 1)
-			log.Warnf("heap probe: register arguments for %s:%s PID %d at address %#x: %v",
+			log.Warnf("heap probe: register arguments for %s:%s PID %d at offset %#x: %v",
 				candidate.point.Provider, candidate.point.Name, pid,
-				candidate.specKey.Address, err)
+				candidate.point.Location, err)
 			continue
 		}
 		if hp.attachments[pid] == nil {
 			hp.attachments[pid] = make(map[attachmentKey]*attachment)
 		}
-		pending := &attachment{specKeys: map[support.USDTSpecKey]libpf.Void{
-			candidate.specKey: {},
-		}}
+		pending := &attachment{specID: specID}
 		hp.attachments[pid][candidate.key] = pending
 		hp.mu.Unlock()
 
@@ -390,6 +367,7 @@ func (hp *Probe) Attach(pr process.Process, mapping *process.RawMapping,
 			PID:          int(pid),
 			Address:      candidate.point.Location,
 			RefCtrOffset: candidate.point.SemaphoreOffset,
+			Cookie:       parcausdt.MergeCookies([]uint32{specID}, nil)[0],
 		})
 		if err != nil {
 			hp.mu.Lock()
@@ -400,13 +378,7 @@ func (hp *Probe) Attach(pr process.Process, mapping *process.RawMapping,
 				if len(hp.attachments[pid]) == 0 {
 					delete(hp.attachments, pid)
 				}
-				for specKey := range pending.specKeys {
-					if deleteErr := hp.usdtSpecs.Delete(specKey); deleteErr != nil &&
-						!errors.Is(deleteErr, cebpf.ErrKeyNotExist) {
-						log.Warnf("heap probe: roll back arguments for PID %d at address %#x: %v",
-							pid, specKey.Address, deleteErr)
-					}
-				}
+				hp.freeSpec(pid, pending.specID)
 			}
 			hp.mu.Unlock()
 			log.Warnf("heap probe: attach %s:%s for PID %d at offset %#x: %v",
@@ -418,7 +390,7 @@ func (hp *Probe) Attach(pr process.Process, mapping *process.RawMapping,
 		hp.mu.Lock()
 		if hp.unloaded || pending.detaching || hp.attachments[pid][candidate.key] != pending {
 			// Detach or Unload claimed or removed the reservation while the
-			// kernel attachment was being created. Its cleanup owns the specs;
+			// kernel attachment was being created. Its cleanup owns the spec;
 			// only the unpublished link remains for this goroutine to close.
 			hp.mu.Unlock()
 			if closeErr := lnk.Close(); closeErr != nil {
@@ -431,6 +403,37 @@ func (hp *Probe) Attach(pr process.Process, mapping *process.RawMapping,
 		hp.mu.Unlock()
 	}
 	return nil
+}
+
+// errNoSpecIDs reports that every USDT spec ID is in use.
+var errNoSpecIDs = errors.New("no free USDT spec IDs")
+
+// allocSpecID reserves an unused, non-zero USDT spec ID. Spec ID 0 means
+// "no spec" to the eBPF side. The caller must hold hp.mu.
+func (hp *Probe) allocSpecID() (uint32, error) {
+	if uint64(len(hp.specIDs)) >= math.MaxUint32 {
+		return 0, errNoSpecIDs
+	}
+	for {
+		hp.nextSpecID++
+		if _, used := hp.specIDs[hp.nextSpecID]; hp.nextSpecID != 0 && !used {
+			hp.specIDs[hp.nextSpecID] = libpf.Void{}
+			return hp.nextSpecID, nil
+		}
+	}
+}
+
+// freeSpec deletes specID from the spec map and releases it for reuse. The
+// caller must hold hp.mu.
+func (hp *Probe) freeSpec(pid libpf.PID, specID uint32) {
+	if hp.usdtSpecs != nil {
+		if err := hp.usdtSpecs.Delete(specID); err != nil &&
+			!errors.Is(err, cebpf.ErrKeyNotExist) {
+			log.Errorf("heap probe: delete USDT arguments for PID %d spec %d: %v",
+				pid, specID, err)
+		}
+	}
+	delete(hp.specIDs, specID)
 }
 
 // Detach implements processmanager.ProbeAttacher.
@@ -473,15 +476,7 @@ func (hp *Probe) Detach(pid libpf.PID) {
 			// Unload or another cleanup already removed this reservation and its specs.
 			continue
 		}
-		if hp.usdtSpecs != nil {
-			for specKey := range cleanup.attached.specKeys {
-				if err := hp.usdtSpecs.Delete(specKey); err != nil &&
-					!errors.Is(err, cebpf.ErrKeyNotExist) {
-					log.Errorf("heap probe: delete USDT arguments for PID %d at address %#x: %v",
-						pid, specKey.Address, err)
-				}
-			}
-		}
+		hp.freeSpec(pid, cleanup.attached.specID)
 		delete(hp.attachments[pid], cleanup.key)
 	}
 	if len(hp.attachments[pid]) == 0 {
@@ -504,6 +499,7 @@ func (hp *Probe) Unload() error {
 	attachments := hp.attachments
 	specMap := hp.usdtSpecs
 	hp.attachments = make(map[libpf.PID]map[attachmentKey]*attachment)
+	hp.specIDs = make(map[uint32]libpf.Void)
 	hp.usdtSpecs = nil
 	hp.mu.Unlock()
 
@@ -518,11 +514,9 @@ func (hp *Probe) Unload() error {
 				}
 			}
 			if specMap != nil {
-				for specKey := range attached.specKeys {
-					if err := specMap.Delete(specKey); err != nil &&
-						!errors.Is(err, cebpf.ErrKeyNotExist) {
-						errs = errors.Join(errs, err)
-					}
+				if err := specMap.Delete(attached.specID); err != nil &&
+					!errors.Is(err, cebpf.ErrKeyNotExist) {
+					errs = errors.Join(errs, err)
 				}
 			}
 		}
