@@ -74,6 +74,17 @@ func hasProbe(t *testing.T, path, name string) bool {
 	return false
 }
 
+// hasBuildNote reports whether the parcagpu library at path has the build
+// note parcagpu stamps its version into (parcagpu v0.4.2-2 and later).
+func hasBuildNote(t *testing.T, path string) bool {
+	t.Helper()
+	ef, err := pfelf.Open(path)
+	require.NoError(t, err)
+	defer ef.Close()
+	return ef.VisitNoteSections([]string{".note.parcagpu"},
+		func(uint64, []byte) bool { return false }) == nil
+}
+
 // runEndToEnd exercises the full process-manager driven GPU probe attachment flow:
 //
 //  1. Start the full tracer pipeline (PID event processor, map monitors, profiling).
@@ -168,6 +179,12 @@ func runEndToEnd(t *testing.T, multiProbe bool) {
 		t.Logf("waiting for GPU interpreter instance (%d interpreters so far)...", len(instances))
 		return false
 	}, 30*time.Second, 200*time.Millisecond, "GPU interpreter never attached after dlopen")
+
+	// Attach records the version from the library's build note.
+	version := gpu.ParcagpuVersion(pid)
+	t.Logf("parcagpu version %q", version)
+	require.Equal(t, hasBuildNote(t, *soPath), version != "",
+		"parcagpu version %q doesn't match the library's build note", version)
 
 	// Simulate kernel launches and wait for timing events.  Retry the
 	// simulation several times — on slow CI the uprobes may not be fully

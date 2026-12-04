@@ -366,6 +366,8 @@ type data struct {
 	// pcSampleHasDevice: pc_sample_batch passes the CUDA device (parcagpu
 	// from before it didn't).
 	pcSampleHasDevice bool
+	// version is the library's parcagpu version from its build note, or "".
+	version string
 
 	links map[util.OnDiskFileIdentifier]*linkEntry // uprobe attachments keyed by inode
 }
@@ -426,10 +428,15 @@ func Loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpr
 		return nil, err
 	}
 	log.Debugf("Found parcagpu USDT probes in %s: %v", info.FileName(), selected)
+	buildInfo := parcagpuBuildInfo(ef)
+	if buildInfo != "" {
+		log.Infof("parcagpu build in %s: %s", info.FileName(), buildInfo)
+	}
 	return &data{
 		path:              info.FileName(),
 		probes:            selected,
 		pcSampleHasDevice: pcSampleHasDevice(info.FileName(), selected),
+		version:           parseParcagpuVersion(buildInfo),
 	}, nil
 }
 
@@ -507,6 +514,9 @@ func (d *data) attach(ebpf interpreter.EbpfHandler, pid libpf.PID, path string,
 
 	startKernelNames(pid)
 	gpuFixers.Store(pid, newGpuTraceFixer(d.pcSampleHasDevice))
+	if d.version != "" {
+		parcagpuVersions.Store(pid, d.version)
+	}
 	return &Instance{
 		d:    d,
 		path: path,
@@ -517,6 +527,7 @@ func (d *data) attach(ebpf interpreter.EbpfHandler, pid libpf.PID, path string,
 
 func (i *Instance) Detach(_ interpreter.EbpfHandler, _ libpf.PID) error {
 	gpuFixers.Delete(i.pid)
+	parcagpuVersions.Delete(i.pid)
 	stopKernelNames(i.pid)
 	DeleteStallReasonMap(uint32(i.pid))
 	DeleteGpuConfigs(uint32(i.pid))
