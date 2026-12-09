@@ -280,6 +280,8 @@ func (l *luajitInstance) addJITRegion(ebpf interpreter.EbpfHandler, pid libpf.PI
 	return nil
 }
 
+// addTrace maps a trace's machine code to the LuaJIT unwinder. It returns the
+// prefixes it inserted, even on error, so the caller can remove them later.
 func (l *luajitInstance) addTrace(ebpf interpreter.EbpfHandler, pid libpf.PID, t trace, g,
 	spadjust uint64) ([]lpm.Prefix, error) {
 	start, end := t.mcode, t.mcode+uint64(t.szmcode)
@@ -289,11 +291,11 @@ func (l *luajitInstance) addTrace(ebpf interpreter.EbpfHandler, pid libpf.PID, t
 		return nil, err
 	}
 	logf("lj: add trace mapping for pid(%v) %x:%x", pid, start, end)
-	for _, prefix := range prefixes {
-		fileID := support.LJJitMarker<<32 | spadjust
+	fileID := support.LJJitMarker<<32 | spadjust
+	for i, prefix := range prefixes {
 		if err := ebpf.UpdatePidInterpreterMapping(pid, prefix, support.ProgUnwindLuaJIT,
 			host.FileID(fileID), g); err != nil {
-			return nil, err
+			return prefixes[:i], err
 		}
 	}
 	return prefixes, nil
@@ -361,66 +363,75 @@ func (l *luajitInstance) processVMs(ebpf interpreter.EbpfHandler, pid libpf.PID)
 			continue
 		}
 		// Don't do anything if nothing changed.
-		if hash == l.traceHashes[g] {
+		if prev, ok := l.traceHashes[g]; ok && hash == prev {
 			continue
 		}
 
 		// We don't bother trying to keep things in sync, just delete them all and re-add them.
-		prefixes := l.prefixesByG[g]
-		l.prefixesByG[g] = nil
-		for _, prefix := range prefixes {
-			_ = ebpf.DeletePidInterpreterMapping(pid, prefix)
-		}
+		removed := l.removeTraces(ebpf, pid, g)
 
 		newPrefixes := []lpm.Prefix{}
-	traceLoop:
-		for i := range traces {
-			t := traces[i]
-			// Validate the trace
-			foundRegion := false
-			for reg := range l.jitRegions {
-				if t.mcode >= reg.start && t.mcode < reg.end {
-					foundRegion = true
-					end := t.mcode + uint64(t.szmcode)
-					if end > reg.end {
-						log.Errorf("trace %v end goes beyond JIT region, bad szmcode", t)
-						continue traceLoop
-					}
-					break
-				}
-			}
-
-			if !foundRegion {
-				log.Errorf("trace %v not in a JIT region", t)
+		for _, t := range traces {
+			if !l.inJITRegion(t) {
 				continue
 			}
-
+			// The trace's machine code runs with CFRAME_SIZE_JIT + spadjust
+			// bytes below the C frame. A side trace's spadjust is already
+			// the absolute adjustment (at least its parent's, see
+			// asm_head_side), so it must not be added to the parent's.
+			// https://github.com/openresty/luajit2/blob/7952882d/src/lj_gdbjit.c#L784
 			stackDelta := uint64(t.spadjust) + uint64(cframeSizeJIT)
-			// If this is a side trace, we need to add the spadjust of the root trace but
-			// only if they are different.
-			//https://github.com/openresty/luajit2/blob/7952882d/src/lj_gdbjit.c#L597
-			if t.root != 0 && traces[t.root].spadjust != t.spadjust {
-				stackDelta += uint64(traces[t.root].spadjust) + uint64(cframeSizeJIT)
-			}
 			p, err := l.addTrace(ebpf, pid, t, uint64(g), stackDelta)
+			newPrefixes = append(newPrefixes, p...)
 			if err != nil {
 				log.Errorf("Error adding trace(%d): %v", t.traceno, err)
-				continue
 			}
-			newPrefixes = append(newPrefixes, p...)
 		}
 
-		log.Infof("LuaJIT traces for pid(%v) added: %d with %d prefixes and removed %d prefixes",
-			pid, len(traces), len(newPrefixes), len(prefixes))
+		logf("lj: traces for pid(%v) added: %d with %d prefixes and removed %d prefixes",
+			pid, len(traces), len(newPrefixes), removed)
 
 		l.prefixesByG[g] = newPrefixes
 		l.traceHashes[g] = hash
 	}
-	l.removeVMs(badVMs)
+	l.removeVMs(ebpf, pid, badVMs)
 	return nil
 }
 
-func (l *luajitInstance) removeVMs(gs []libpf.Address) {
+// inJITRegion checks that a trace lies entirely in a known JIT region.
+func (l *luajitInstance) inJITRegion(t trace) bool {
+	end := t.mcode + uint64(t.szmcode)
+	for reg := range l.jitRegions {
+		if t.mcode >= reg.start && t.mcode < reg.end {
+			if end > reg.end {
+				log.Errorf("trace %v end goes beyond JIT region, bad szmcode", t)
+				return false
+			}
+			return true
+		}
+	}
+	log.Errorf("trace %v not in a JIT region", t)
+	return false
+}
+
+// removeTraces deletes the eBPF mappings of all traces of VM g and returns
+// how many prefixes were removed.
+func (l *luajitInstance) removeTraces(ebpf interpreter.EbpfHandler, pid libpf.PID,
+	g libpf.Address) int {
+	prefixes := l.prefixesByG[g]
+	for _, prefix := range prefixes {
+		_ = ebpf.DeletePidInterpreterMapping(pid, prefix)
+	}
+	delete(l.prefixesByG, g)
+	delete(l.traceHashes, g)
+	return len(prefixes)
+}
+
+func (l *luajitInstance) removeVMs(ebpf interpreter.EbpfHandler, pid libpf.PID,
+	gs []libpf.Address) {
+	for _, g := range gs {
+		l.removeTraces(ebpf, pid, g)
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, g := range gs {
@@ -544,6 +555,4 @@ func (l *luajitInstance) Symbolize(frame libpf.EbpfFrame, frames *libpf.Frames, 
 	default:
 		return fmt.Errorf("unrecognized LuaJIT frame kind: %d", ljkind)
 	}
-
-	return nil
 }
