@@ -47,24 +47,24 @@ func TestIntegration(t *testing.T) {
 		structure []string
 	}{
 		{"fib", []string{
-			"main",
-			"u:run_duration",
+			"main chunk",
+			"u.run_duration",
 			"f",
-			"fib:calc",
-			"Fibonacci:naive",
+			"fib.calc",
+			"Fibonacci.naive",
 			"inner",
 		}},
 		{"comp", []string{
-			"main",
-			"u:run_duration",
+			"main chunk",
+			"u.run_duration",
 			"f",
-			"c:comp",
-			"lzw:compress",
+			"c.comp",
+			"lzw.compress",
 		}},
 		// TODO: Do we want to checkin the cjson.so or can we load it dynamically?
 		// {"json", []string{
-		// 	"main",
-		// 	"u:run_duration",
+		// 	"main chunk",
+		// 	"u.run_duration",
 		// 	"f",
 		// 	"n:call",
 		// 	"pcall",
@@ -73,8 +73,8 @@ func TestIntegration(t *testing.T) {
 		// }},
 		// TODO: get the unwinding working across ffi callbacks.
 		// {"ffi", []string{
-		// 	"main",
-		// 	"u:run_duration",
+		// 	"main chunk",
+		// 	"u.run_duration",
 		// 	"f",
 		// 	"q:sort",
 		// 	"ffi:C:qsort",
@@ -115,11 +115,16 @@ func TestIntegration(t *testing.T) {
 
 					passes, fails, traces := 0, 0, 0
 					tick := time.NewTicker(5 * time.Second)
+					deadline := time.After(2 * time.Minute)
 				done:
 					for {
 						select {
 						case <-tick.C:
 							t.Log("passes", passes, "fails", fails, "total", traces)
+						case <-deadline:
+							t.Errorf("no matching stack in 2m: passes %d fails %d total %d",
+								passes, fails, traces)
+							break done
 						case <-ctx.Done():
 							break done
 						case traceEvent := <-traceCh:
@@ -134,6 +139,9 @@ func TestIntegration(t *testing.T) {
 								passes++
 							} else {
 								fails++
+								if fails <= 3 {
+									logFrames(t, trace.Frames)
+								}
 							}
 							if passes > 1 {
 								break done
@@ -146,6 +154,17 @@ func TestIntegration(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func logFrames(t *testing.T, frames libpf.Frames) {
+	t.Helper()
+	t.Log("unexpected stack:")
+	for _, f := range frames {
+		v := f.Value()
+		if v.Type == libpf.LuaJITFrame {
+			t.Logf("  %s (%s:%d)", v.FunctionName.String(), v.SourceFile.String(), v.SourceLine)
+		}
 	}
 }
 
