@@ -78,12 +78,15 @@ func bcModeAIsDst(op uint32) bool {
 	return bcModeA(op) == BCMdst
 }
 
+// ljMetaNames are the metamethod names in MMS order, as returned by
+// lj_debug_funcname.
+// https://github.com/openresty/luajit2/blob/7952882d/src/lj_obj.h#L556
 var ljMetaNames = []string{
-	"index", "newindex", "gc",
-	"mode", "eq", "len", "lt", "le", "concat",
-	"call", "add", "sub", "mul", "div", "mod", "pow", "unm",
-	"metatable", "tostring", "new", "pairs",
-	"ipairs",
+	"__index", "__newindex", "__gc",
+	"__mode", "__eq", "__len", "__lt", "__le", "__concat",
+	"__call", "__add", "__sub", "__mul", "__div", "__mod", "__pow", "__unm",
+	"__metatable", "__tostring", "__new", "__pairs",
+	"__ipairs",
 }
 
 const (

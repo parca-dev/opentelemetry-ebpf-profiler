@@ -14,7 +14,7 @@ package luajit // import "go.opentelemetry.io/ebpf-profiler/interpreter/luajit"
 import (
 	"errors"
 	"fmt"
-	"unicode/utf8"
+	"strings"
 	"unsafe"
 
 	"go.opentelemetry.io/ebpf-profiler/libpf"
@@ -28,6 +28,9 @@ const (
 	stringGCType  = 4
 	//https://github.com/openresty/luajit2/blob/7952882d/src/lj_def.h#L66
 	byteCodeMax = 1 << 26
+	// ljFR2 is LJ_FR2, the number of extra frame slots for 64-bit frame
+	// links. It is 1 on all GC64 builds, which are the only ones supported.
+	ljFR2 = 1
 )
 
 type GCobj struct {
@@ -113,10 +116,9 @@ func newProto(rm remotememory.RemoteMemory, pt libpf.Address) (*proto, error) {
 	}
 
 	// string data is stored after the GCstr object
-	p.name = rm.String(p.chunkname + sizeofGCstr)
-	if !utf8.ValidString(p.name) {
-		return nil, errors.New("invalid chunkname string")
-	}
+	// Chunks loaded from a bytecode string without an explicit name use the
+	// bytecode itself as the chunkname, so it need not be valid UTF-8.
+	p.name = strings.ToValidUTF8(rm.String(p.chunkname+sizeofGCstr), "\uFFFD")
 
 	// This should never be empty string.
 	if p.name == "" {
@@ -336,15 +338,18 @@ restart:
 			case BC_GGET:
 				return p.getConstant(bcD(ins)), nil
 			case BC_TGETS:
-				method := p.getConstant(bcC(ins))
+				key := p.getConstant(bcC(ins))
 				table, err := p.getSlotName(pc, bcB(ins))
 				if err != nil {
 					return "", err
 				}
-				if table != "" {
-					return table + ":" + method, nil
+				if table == "" {
+					return key, nil
 				}
-				return method, nil
+				if p.isMethodLookup(pc, ins) {
+					return table + ":" + key, nil
+				}
+				return table + "." + key, nil
 			case BC_UGET:
 				return p.getUpvalueName(bcD(ins)), nil
 			default:
@@ -354,6 +359,18 @@ restart:
 	}
 
 	return "", nil
+}
+
+// isMethodLookup reports whether the TGETS instruction at pc looks up a
+// method for an obj:method() call, rather than a plain field. The parser
+// emits a MOV of the object into the self slot right before the TGETS.
+// https://github.com/openresty/luajit2/blob/7952882d/src/lj_debug.c#L281
+func (p *proto) isMethodLookup(pc, tgets uint32) bool {
+	if pc == 0 {
+		return false
+	}
+	prev := p.bc[pc-1]
+	return bcOp(prev) == BC_MOV && bcA(prev) == bcA(tgets)+1+ljFR2 && bcD(prev) == bcB(tgets)
 }
 
 func (p *proto) getFunctionName(pc uint32) (string, error) {

@@ -224,6 +224,7 @@ func insAD(op, a, d uint32) uint32 {
 
 func TestGetFunctionName(t *testing.T) {
 	// local m = require("m"); print(); m:foo(); string.format(); <upvalue>()
+	// Method calls are emitted as a MOV of self followed by TGETS.
 	p := &proto{
 		protoRaw: protoRaw{sizebc: 14},
 		bc: []uint32{
@@ -233,8 +234,8 @@ func TestGetFunctionName(t *testing.T) {
 			ins(BC_CALL, 0, 2, 2),
 			insAD(BC_GGET, 1, 2), // 1 = print
 			ins(BC_CALL, 1, 1, 1),
+			insAD(BC_MOV, 3, 0),    // self (slot ra+1+LJ_FR2) = m
 			ins(BC_TGETS, 1, 0, 3), // 1 = m.foo
-			insAD(BC_MOV, 2, 0),
 			ins(BC_CALL, 1, 1, 2),
 			insAD(BC_GGET, 1, 4),   // 1 = string
 			ins(BC_TGETS, 1, 1, 5), // 1 = string.format
@@ -258,7 +259,7 @@ func TestGetFunctionName(t *testing.T) {
 		}{
 			{3, "require"},
 			{5, "print"},
-			{11, "string:format"},
+			{11, "string.format"},
 			{13, "helper"},
 		} {
 			name, err := p.getFunctionName(tc.pc)
@@ -273,6 +274,12 @@ func TestGetFunctionName(t *testing.T) {
 			require.Equal(t, "foo", name)
 		}
 	}
+
+	// Metamethods are named after the metamethod.
+	p.bc[2] = ins(BC_ADDVV, 2, 0, 1)
+	name, err := p.getFunctionName(2)
+	require.NoError(t, err)
+	require.Equal(t, "__add", name)
 
 	// Out of range constants and upvalues must not panic.
 	p.varinforaw = nil
