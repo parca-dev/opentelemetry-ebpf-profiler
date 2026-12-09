@@ -1,13 +1,13 @@
 {
-  "coredump-ref": "220323f5b3754ee0c5d0c36e9ef0002b0acc5357413c4c6b53990ebf517b47cd",
+  "coredump-ref": "06fd3f79a7816d4132cded27636f51dd7a39c6c091b4f95576b3c30cdfba93d3",
   "threads": [
     {
-      "lwp": 518871,
+      "lwp": 642852,
       "frames": [
         "work+0 in @testsources/luajit/stacks.lua:0",
-        "function <testsources/luajit/stacks.lua:69>+23 in @testsources/luajit/stacks.lua:92",
-        "main+1 in @testsources/luajit/stacks.lua:96",
-        "main chunk+98 in @testsources/luajit/stacks.lua:98",
+        "function <testsources/luajit/stacks.lua:70>+24 in @testsources/luajit/stacks.lua:94",
+        "main+1 in @testsources/luajit/stacks.lua:98",
+        "main chunk+100 in @testsources/luajit/stacks.lua:100",
         "luajit+0x1f9d1",
         "luajit+0x891a",
         "luajit+0x9b5e",
@@ -22,8 +22,16 @@
   ],
   "modules": [
     {
+      "ref": "5dcc4d25466e29ca390ed6fabb371c69b65dff6fa4e91c34561057a020d6994a",
+      "local-path": "/usr/lib/x86_64-linux-gnu/libm.so.6"
+    },
+    {
+      "ref": "5fc0940888e9d2e1a00e66d6b1a559c36364ee867683652e1074fa576952cc3f",
+      "local-path": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
+    },
+    {
       "ref": "6fe3a22a6e07d772a21c64432fd0e3ee10c815c4353c7e0608abee157c368859",
-      "local-path": "/tmp/claude-1000/-home-tpr-src-oss-parca-prof/ca012e4a-aedf-4254-b3ea-189df1d6caca/scratchpad/lj-src/src/luajit"
+      "local-path": "/opt/luajit2-7952882d/bin/luajit"
     },
     {
       "ref": "755a371e86cc9f564ab54f66140747700fb0a103f698f659f2060f707897e09a",
@@ -32,14 +40,6 @@
     {
       "ref": "d93224d2b0dab4247598be683adca02f5cf00586f99c187579cd7e92058fb7cb",
       "local-path": "/usr/lib/x86_64-linux-gnu/libgcc_s.so.1"
-    },
-    {
-      "ref": "5dcc4d25466e29ca390ed6fabb371c69b65dff6fa4e91c34561057a020d6994a",
-      "local-path": "/usr/lib/x86_64-linux-gnu/libm.so.6"
-    },
-    {
-      "ref": "5fc0940888e9d2e1a00e66d6b1a559c36364ee867683652e1074fa576952cc3f",
-      "local-path": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
     }
   ]
 }
