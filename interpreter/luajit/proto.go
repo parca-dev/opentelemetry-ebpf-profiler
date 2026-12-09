@@ -373,19 +373,31 @@ func (p *proto) isMethodLookup(pc, tgets uint32) bool {
 	return bcOp(prev) == BC_MOV && bcA(prev) == bcA(tgets)+1+ljFR2 && bcD(prev) == bcB(tgets)
 }
 
+// getFunctionName returns the name of the function called by the
+// instruction at pc, or "" if it is unknown.
+// https://github.com/openresty/luajit2/blob/7952882d/src/lj_debug.c#L302
 func (p *proto) getFunctionName(pc uint32) (string, error) {
-	if p == nil {
-		return "main", nil
-	}
-	if pc >= p.sizebc {
-		// TODO: can we get a better pc for JIT frames?
-		pc = 0
+	if p == nil || pc >= p.sizebc {
+		return "", nil
 	}
 	slot, metaname := getSlotOrMetaname(p.bc[pc])
 	if metaname != "" {
 		return metaname, nil
 	}
 	return p.getSlotName(pc, slot)
+}
+
+// anonymousName names a function that its caller can't name, the way
+// LuaJIT's tracebacks do.
+func (p *proto) anonymousName() string {
+	if p.firstline == 0 {
+		return "main chunk"
+	}
+	name := p.name
+	if len(name) > 0 && (name[0] == '@' || name[0] == '=') {
+		name = name[1:]
+	}
+	return fmt.Sprintf("function <%s:%d>", name, p.firstline)
 }
 
 // maxULEB128Len is the longest encoding of a uint32 as ULEB128.

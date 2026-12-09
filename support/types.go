@@ -439,7 +439,6 @@ const (
 )
 
 const (
-	LJFFIFunc        = 0xff1
 	LJNormalFrame    = 0x0
 	LJGReport        = 0xff2
 	LJCframeSpaceX86 = 0x50

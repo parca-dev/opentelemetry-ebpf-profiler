@@ -521,7 +521,9 @@ static inline EBPF_INLINE PerCPURecord *get_pristine_per_cpu_record()
   record->luajitUnwindState.prevframe       = 0;
   record->luajitUnwindState.L_ptr           = 0;
   record->luajitUnwindState.cframe          = 0;
+  record->luajitUnwindState.G_ptr           = 0;
   record->luajitUnwindState.is_jit          = false;
+  record->luajitUnwindState.past_leaf       = false;
   record->rubyUnwindState.jit_detected      = false;
   record->unwindersDone                     = 0;
   record->tailCalls                         = 0;

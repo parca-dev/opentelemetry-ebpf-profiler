@@ -905,9 +905,6 @@ typedef struct LJScratchSpace {
   LJState L;
   LJGlobalPart G;
   LJFuncPart f;
-  void *G_to_report;
-  u32 *prev_proto;
-  u32 prev_pc;
 } LJScratchSpace;
 
 typedef struct LJUnwindState {
@@ -917,7 +914,13 @@ typedef struct LJUnwindState {
   // If we have intertwined interpreter and native frames use cframe to track we have more
   // jumps back to native unwinder to do.
   void *cframe;
+  // The global_State of the first validated Lua context in this trace. Later
+  // contexts (e.g. the thread that resumed a coroutine) must belong to it.
+  void *G_ptr;
   bool is_jit;
+  // Set once the first Lua context has been walked. After that the CPU
+  // registers no longer describe the Lua state being unwound.
+  bool past_leaf;
 } LJUnwindState;
 
 // Container for additional scratch space needed by the HotSpot unwinder.

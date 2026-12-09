@@ -73,6 +73,10 @@ type luajitInstance struct {
 	mu  sync.Mutex
 	vms vmMap
 
+	// traceMu protects the JIT region and trace state below, which is
+	// updated from SynchronizeMappings, Symbolize and Detach.
+	traceMu sync.Mutex
+
 	// Currently mapped prefixes for each vms traces
 	prefixesByG map[libpf.Address][]lpm.Prefix
 
@@ -126,6 +130,8 @@ func (l *luajitInstance) UsesAnonymousMappings() bool {
 }
 
 func (l *luajitInstance) Detach(ebpf interpreter.EbpfHandler, pid libpf.PID) error {
+	l.traceMu.Lock()
+	defer l.traceMu.Unlock()
 	// Clear memory ranges
 	for _, prefixes := range l.prefixes {
 		for _, prefix := range prefixes {
@@ -300,6 +306,8 @@ func (l *luajitInstance) SynchronizeMappings(ebpf interpreter.EbpfHandler,
 
 func (l *luajitInstance) synchronizeMappings(ebpf interpreter.EbpfHandler, pid libpf.PID,
 	mappings []process.RawMapping) error {
+	l.traceMu.Lock()
+	defer l.traceMu.Unlock()
 	cycle := l.cycle
 	l.cycle++
 	for i := range mappings {
@@ -435,19 +443,45 @@ func (l *luajitInstance) getGCproto(pt libpf.Address) (*proto, error) {
 	return gc, nil
 }
 
-// symbolizeFrame symbolizes the previous (up the stack)
+// noBCPos is NO_BCPOS, used by the eBPF unwinder when a bytecode position is
+// unknown.
+const noBCPos = ^uint32(0)
+
+// symbolizeFrame appends the frame for the function with GCproto ptAddr
+// (0 for a C or fast function), stopped at bytecode position pc and named
+// funcName by its caller.
 func (l *luajitInstance) symbolizeFrame(funcName string, ptAddr libpf.Address,
 	pc uint32, frames *libpf.Frames) error {
+	if ptAddr == 0 {
+		if funcName == "" {
+			funcName = "?"
+		}
+		frames.Append(&libpf.Frame{
+			Type:         libpf.LuaJITFrame,
+			FunctionName: libpf.Intern(funcName),
+			SourceFile:   libpf.Intern("[C]"),
+		})
+		return nil
+	}
 	pt, err := l.getGCproto(ptAddr)
 	if err != nil {
 		return err
 	}
-	line := pt.getLine(pc)
+	var line, offset uint32
+	if pc != noBCPos {
+		line = pt.getLine(pc)
+		if line >= pt.firstline {
+			offset = line - pt.firstline
+		}
+	}
 	fileName := pt.getName()
+	if funcName == "" {
+		funcName = pt.anonymousName()
+	}
 	logf("lj: [%x] %v+%v at %v:%v", ptAddr, funcName, pc, fileName, line)
 	frames.Append(&libpf.Frame{
 		Type:           libpf.LuaJITFrame,
-		FunctionOffset: pc,
+		FunctionOffset: offset,
 		FunctionName:   libpf.Intern(funcName),
 		SourceFile:     libpf.Intern(fileName),
 		SourceLine:     libpf.SourceLineno(line),
@@ -470,75 +504,41 @@ func (l *luajitInstance) Symbolize(frame libpf.EbpfFrame, frames *libpf.Frames, 
 		return interpreter.ErrMismatchInterpreterType
 	}
 
-	var funcName string
 	ljkind := frame.Data()
 	switch ljkind {
 	case support.LJNormalFrame:
 		if frame.NumVariables() < 3 {
 			return errors.New("LuaJIT normal frame not large enough")
 		}
-		callerPT := libpf.Address(frame.Variable(1))
-
-		pt, err := l.getGCproto(callerPT)
-		if err != nil {
-			return err
-		}
-
 		var0 := frame.Variable(0)
 		callerPC := uint32(var0 & 0xFFFFFFFF)
 		calleePC := uint32(var0 >> 32)
-		funcName, err := pt.getFunctionName(callerPC)
-		if err != nil {
-			return err
-		}
+		callerPT := libpf.Address(frame.Variable(1))
 		calleePT := libpf.Address(frame.Variable(2))
-		if err := l.symbolizeFrame(funcName, calleePT,
-			calleePC, frames); err != nil {
-			return err
-		}
 
-		return nil
-	case support.LJFFIFunc:
-		if frame.NumVariables() < 1 {
-			return errors.New("LuaJIT FFI frame not large enough")
+		// The callee is named after the call site in its caller, like
+		// lj_debug_funcname. Without a Lua caller it has no name.
+		var funcName string
+		if callerPT != 0 && callerPC != noBCPos {
+			// A broken caller only costs the callee its name.
+			if pt, err := l.getGCproto(callerPT); err != nil {
+				logf("lj: caller proto %x: %v", callerPT, err)
+			} else if funcName, err = pt.getFunctionName(callerPC); err != nil {
+				logf("lj: caller name %x:%d: %v", callerPT, callerPC, err)
+			}
 		}
-		funcId := libpf.Address(frame.Variable(0)) & 7
-		switch funcId {
-		case 0:
-			funcName = "lua-frame"
-		case 1:
-			funcName = "c-frame"
-		case 2:
-			funcName = "cont-frame"
-		case 3:
-			return errors.New("unexpected frame type 3")
-		case 4:
-			funcName = "lua-pframe"
-		case 5:
-			funcName = "cpcall"
-		case 6:
-			funcName = "ff-pcall"
-		case 7:
-			funcName = "ff-pcall-hook"
-		}
-		frames.Append(&libpf.Frame{
-			Type:         libpf.LuaJITFrame,
-			FunctionName: libpf.Intern("LuaJIT FFI: " + funcName),
-		})
-		return nil
+		return l.symbolizeFrame(funcName, calleePT, calleePC, frames)
 	case support.LJGReport:
 		if frame.NumVariables() < 1 {
 			return errors.New("LuaJIT G report frame not large enough")
 		}
 		g := libpf.Address(frame.Variable(0))
-		if g != 0 {
-			unseen := l.addVM(g)
-			if unseen {
-				log.Infof("New LuaJIT instance detected: %v", g)
-				if l.ebpf.CoredumpTest() {
-					return interpreter.ErrLJRestart
-				}
-			}
+		if g != 0 && l.addVM(g) {
+			log.Infof("New LuaJIT instance detected: %v", g)
+			// Map its traces now rather than on the next mapping change.
+			l.traceMu.Lock()
+			defer l.traceMu.Unlock()
+			return l.processVMs(l.ebpf, l.pid)
 		}
 		return nil
 	default:

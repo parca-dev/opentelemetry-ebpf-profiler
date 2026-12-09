@@ -218,7 +218,6 @@ const (
 )
 
 const (
-	LJFFIFunc        = C.LUAJIT_FFI_FUNC
 	LJNormalFrame    = C.LUAJIT_NORMAL_FRAME
 	LJGReport        = C.LUAJIT_G_REPORT
 	LJCframeSpaceX86 = C.LUAJIT_CFRAME_SPACE_X86_64
