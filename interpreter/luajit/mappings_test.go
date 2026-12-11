@@ -12,6 +12,7 @@ package luajit
 
 import (
 	"debug/elf"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -32,13 +33,24 @@ type prefixKey struct {
 type ebpfMapsMockup struct {
 	interpreter.EbpfHandlerStubs
 	prefixes map[prefixKey]lpm.Prefix
+	fileIDs  map[prefixKey]host.FileID
+	// failAfter makes UpdatePidInterpreterMapping fail once this many
+	// mappings exist, when non-zero.
+	failAfter int
 }
 
 var _ interpreter.EbpfHandler = &ebpfMapsMockup{}
 
 func (m *ebpfMapsMockup) UpdatePidInterpreterMapping(pid libpf.PID,
-	pfx lpm.Prefix, _ uint8, _ host.FileID, _ uint64) error {
-	m.prefixes[prefixKey{pid: pid, pfx: pfx}] = pfx
+	pfx lpm.Prefix, _ uint8, fileID host.FileID, _ uint64) error {
+	if m.failAfter != 0 && len(m.prefixes) >= m.failAfter {
+		return errors.New("map full")
+	}
+	k := prefixKey{pid: pid, pfx: pfx}
+	m.prefixes[k] = pfx
+	if m.fileIDs != nil {
+		m.fileIDs[k] = fileID
+	}
 	return nil
 }
 
@@ -72,10 +84,13 @@ func TestSynchronizeMappings(t *testing.T) {
 			require.NoError(t, err)
 		}
 		initial := tc.calls[0]
-		require.Empty(t, lj.jitRegions[keyForMapping(&initial)])
-		require.Empty(t, lj.prefixes[regionKey{initial.Vaddr, initial.Vaddr + initial.Length}])
+		_, ok := lj.jitRegions[keyForMapping(&initial)]
+		require.False(t, ok)
+		_, ok = lj.prefixes[regionKey{initial.Vaddr, initial.Vaddr + initial.Length}]
+		require.False(t, ok)
 		final := tc.calls[len(tc.calls)-1]
-		require.NotEmpty(t, lj.jitRegions[keyForMapping(&final)])
+		_, ok = lj.jitRegions[keyForMapping(&final)]
+		require.True(t, ok)
 		require.NotEmpty(t, lj.prefixes[regionKey{final.Vaddr, final.Vaddr + final.Length}])
 		err := lj.Detach(ebpf, 0)
 		require.NoError(t, err)

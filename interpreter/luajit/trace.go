@@ -13,7 +13,6 @@ package luajit // import "go.opentelemetry.io/ebpf-profiler/interpreter/luajit"
 
 import (
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"hash/fnv"
 
@@ -55,51 +54,75 @@ type trace struct {
 // key == traceId
 type traceMap map[uint16]trace
 
-func getAndHashTraceAddrs(tracesAddr libpf.Address, rm remotememory.RemoteMemory) (
-	hash uint64, sizetrace int, traceAddrs []libpf.Address, err error) {
+// readTraceAddrs returns the size of J->trace and the non-NULL GCtrace
+// pointers in it.
+func readTraceAddrs(tracesAddr libpf.Address, rm remotememory.RemoteMemory) (
+	sizetrace int, traceAddrs []libpf.Address, err error) {
 	j := jitStatePart{}
 	if err := rm.Read(tracesAddr, pfunsafe.FromPointer(&j)); err != nil {
-		return 0, 0, nil, err
+		return 0, nil, err
 	}
-	if j.sizetrace > 65535 {
-		return 0, 0, nil, fmt.Errorf("invalid sizetrace %d (traces:%x)", j.sizetrace, tracesAddr)
+	// TraceNo is a uint16 and trace 0 is reserved, so J->trace never holds
+	// more than 65536 entries.
+	if j.sizetrace > 65536 {
+		return 0, nil, fmt.Errorf("invalid sizetrace %d (traces:%x)", j.sizetrace, tracesAddr)
 	}
-	traceAddrs = []libpf.Address{}
-	b := make([]byte, 8)
-	h := fnv.New64()
-	binary.LittleEndian.PutUint32(b, j.sizetrace)
-	_, _ = h.Write(b[:4])
 	addrs := make([]libpf.Address, j.sizetrace)
 	if err := rm.Read(j.trace, pfunsafe.FromSlice(addrs)); err != nil {
-		return 0, 0, nil, err
+		return 0, nil, err
 	}
+	traceAddrs = make([]libpf.Address, 0, len(addrs))
 	for _, addr := range addrs {
-		if addr == 0 {
-			continue
+		if addr != 0 {
+			traceAddrs = append(traceAddrs, addr)
 		}
-		binary.LittleEndian.PutUint64(b, uint64(addr))
-		_, _ = h.Write(b)
-		traceAddrs = append(traceAddrs, addr)
 	}
-	return h.Sum64(), int(j.sizetrace), traceAddrs, nil
+	return int(j.sizetrace), traceAddrs, nil
 }
 
+// loadTraces reads all live traces of a VM. The returned hash covers every
+// field the eBPF mappings are derived from, so a freed trace whose GCtrace
+// and number are reused for different machine code is still detected as a
+// change. Traces that can't be read or fail validation are skipped: the
+// target is running, and a trace may be freed while we read it.
 func loadTraces(tracesAddr libpf.Address, rm remotememory.RemoteMemory) (uint64, traceMap, error) {
-	h, sztrace, traceAddrs, err := getAndHashTraceAddrs(tracesAddr, rm)
+	sztrace, traceAddrs, err := readTraceAddrs(tracesAddr, rm)
 	if err != nil {
 		return 0, nil, err
 	}
-	traces := traceMap{}
+	h := fnv.New64a()
+	var b [8]byte
+	binary.LittleEndian.PutUint32(b[:], uint32(sztrace))
+	_, _ = h.Write(b[:4])
+	traces := make(traceMap, len(traceAddrs))
 	for _, addr := range traceAddrs {
 		t := trace{}
 		if err := rm.Read(addr+tracePartOffset, pfunsafe.FromPointer(&t)); err != nil {
-			return 0, nil, err
+			logf("lj: failed to read trace at %x: %v", addr, err)
+			continue
 		}
-		if t.traceno > uint16(sztrace) {
-			return 0, nil, errors.New("invalid traceno")
+		if t.traceno == 0 || int(t.traceno) >= sztrace || t.mcode == 0 {
+			logf("lj: invalid trace(%d) at %x", t.traceno, addr)
+			continue
 		}
-		logf("lj: added trace(%d) from %x", t.traceno, tracesAddr)
+		if _, dup := traces[t.traceno]; dup {
+			logf("lj: duplicate trace(%d) at %x", t.traceno, addr)
+			continue
+		}
 		traces[t.traceno] = t
 	}
-	return h, traces, nil
+	// Hash in trace number order so the result doesn't depend on map
+	// iteration order.
+	for no := range uint32(sztrace) {
+		t, ok := traces[uint16(no)]
+		if !ok {
+			continue
+		}
+		binary.LittleEndian.PutUint64(b[:], uint64(t.traceno)<<48|
+			uint64(t.spadjust)<<32|uint64(t.szmcode))
+		_, _ = h.Write(b[:])
+		binary.LittleEndian.PutUint64(b[:], t.mcode)
+		_, _ = h.Write(b[:])
+	}
+	return h.Sum64(), traces, nil
 }

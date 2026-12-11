@@ -74,16 +74,27 @@ func getSlotOrMetaname(ins uint32) (slot uint32, metaname string) {
 func bcModeAIsBase(op uint32) bool {
 	return bcModeA(op) == BCMbase
 }
-func bcModeAIsDst(op uint32) bool {
-	return bcModeA(op) == BCMdst
+
+// bcIsBitOp reports whether op is a bitwise opcode in LuaJIT builds that have
+// them. They number where bcMode has the FUNC* entries, which only appear as
+// the header at bc[0] that the backwards slot walk never reaches.
+func bcIsBitOp(op uint32) bool {
+	return op >= BC_FUNCF && op < BC_FUNCF+bcNumBitOps
 }
 
+func bcModeAIsDst(op uint32) bool {
+	return bcModeA(op) == BCMdst || bcIsBitOp(op)
+}
+
+// ljMetaNames are the metamethod names in MMS order, as returned by
+// lj_debug_funcname.
+// https://github.com/openresty/luajit2/blob/7952882d/src/lj_obj.h#L556
 var ljMetaNames = []string{
-	"index", "newindex", "gc",
-	"mode", "eq", "len", "lt", "le", "concat",
-	"call", "add", "sub", "mul", "div", "mod", "pow", "unm",
-	"metatable", "tostring", "new", "pairs",
-	"ipairs",
+	"__index", "__newindex", "__gc",
+	"__mode", "__eq", "__len", "__lt", "__le", "__concat",
+	"__call", "__add", "__sub", "__mul", "__div", "__mod", "__pow", "__unm",
+	"__metatable", "__tostring", "__new", "__pairs",
+	"__ipairs",
 }
 
 const (

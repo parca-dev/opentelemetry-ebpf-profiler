@@ -20,6 +20,8 @@ import (
 	"sync"
 	"unsafe"
 
+	"github.com/elastic/go-freelru"
+
 	"go.opentelemetry.io/ebpf-profiler/host"
 	"go.opentelemetry.io/ebpf-profiler/internal/log"
 	"go.opentelemetry.io/ebpf-profiler/interpreter"
@@ -64,7 +66,7 @@ type luajitData struct {
 type luajitInstance struct {
 	interpreter.InstanceStubs
 	rm         remotememory.RemoteMemory
-	protos     map[libpf.Address]*proto
+	protos     *freelru.LRU[libpf.Address, *proto]
 	jitRegions regionMap
 	pid        libpf.PID
 	ebpf       interpreter.EbpfHandler
@@ -72,6 +74,10 @@ type luajitInstance struct {
 	// consumed in SynchronizeMappings so needs to be protected by a mutex.
 	mu  sync.Mutex
 	vms vmMap
+
+	// traceMu protects the JIT region and trace state below, which is
+	// updated from SynchronizeMappings, Symbolize and Detach.
+	traceMu sync.Mutex
 
 	// Currently mapped prefixes for each vms traces
 	prefixesByG map[libpf.Address][]lpm.Prefix
@@ -102,10 +108,16 @@ func (d *luajitData) Attach(ebpf interpreter.EbpfHandler, pid libpf.PID, _ libpf
 		return nil, err
 	}
 
+	protos, err := freelru.New[libpf.Address, *proto](interpreter.LruFunctionCacheSize,
+		libpf.Address.Hash32)
+	if err != nil {
+		return nil, err
+	}
+
 	return &luajitInstance{rm: rm,
 		pid:         pid,
 		ebpf:        ebpf,
-		protos:      make(map[libpf.Address]*proto),
+		protos:      protos,
 		jitRegions:  make(regionMap),
 		prefixes:    make(map[regionKey][]lpm.Prefix),
 		prefixesByG: make(map[libpf.Address][]lpm.Prefix),
@@ -126,6 +138,8 @@ func (l *luajitInstance) UsesAnonymousMappings() bool {
 }
 
 func (l *luajitInstance) Detach(ebpf interpreter.EbpfHandler, pid libpf.PID) error {
+	l.traceMu.Lock()
+	defer l.traceMu.Unlock()
 	// Clear memory ranges
 	for _, prefixes := range l.prefixes {
 		for _, prefix := range prefixes {
@@ -274,6 +288,8 @@ func (l *luajitInstance) addJITRegion(ebpf interpreter.EbpfHandler, pid libpf.PI
 	return nil
 }
 
+// addTrace maps a trace's machine code to the LuaJIT unwinder. It returns the
+// prefixes it inserted, even on error, so the caller can remove them later.
 func (l *luajitInstance) addTrace(ebpf interpreter.EbpfHandler, pid libpf.PID, t trace, g,
 	spadjust uint64) ([]lpm.Prefix, error) {
 	start, end := t.mcode, t.mcode+uint64(t.szmcode)
@@ -283,11 +299,11 @@ func (l *luajitInstance) addTrace(ebpf interpreter.EbpfHandler, pid libpf.PID, t
 		return nil, err
 	}
 	logf("lj: add trace mapping for pid(%v) %x:%x", pid, start, end)
-	for _, prefix := range prefixes {
-		fileID := support.LJJitMarker<<32 | spadjust
+	fileID := support.LJJitMarker<<32 | spadjust
+	for i, prefix := range prefixes {
 		if err := ebpf.UpdatePidInterpreterMapping(pid, prefix, support.ProgUnwindLuaJIT,
 			host.FileID(fileID), g); err != nil {
-			return nil, err
+			return prefixes[:i], err
 		}
 	}
 	return prefixes, nil
@@ -300,6 +316,8 @@ func (l *luajitInstance) SynchronizeMappings(ebpf interpreter.EbpfHandler,
 
 func (l *luajitInstance) synchronizeMappings(ebpf interpreter.EbpfHandler, pid libpf.PID,
 	mappings []process.RawMapping) error {
+	l.traceMu.Lock()
+	defer l.traceMu.Unlock()
 	cycle := l.cycle
 	l.cycle++
 	for i := range mappings {
@@ -353,66 +371,75 @@ func (l *luajitInstance) processVMs(ebpf interpreter.EbpfHandler, pid libpf.PID)
 			continue
 		}
 		// Don't do anything if nothing changed.
-		if hash == l.traceHashes[g] {
+		if prev, ok := l.traceHashes[g]; ok && hash == prev {
 			continue
 		}
 
 		// We don't bother trying to keep things in sync, just delete them all and re-add them.
-		prefixes := l.prefixesByG[g]
-		l.prefixesByG[g] = nil
-		for _, prefix := range prefixes {
-			_ = ebpf.DeletePidInterpreterMapping(pid, prefix)
-		}
+		removed := l.removeTraces(ebpf, pid, g)
 
 		newPrefixes := []lpm.Prefix{}
-	traceLoop:
-		for i := range traces {
-			t := traces[i]
-			// Validate the trace
-			foundRegion := false
-			for reg := range l.jitRegions {
-				if t.mcode >= reg.start && t.mcode < reg.end {
-					foundRegion = true
-					end := t.mcode + uint64(t.szmcode)
-					if end > reg.end {
-						log.Errorf("trace %v end goes beyond JIT region, bad szmcode", t)
-						continue traceLoop
-					}
-					break
-				}
-			}
-
-			if !foundRegion {
-				log.Errorf("trace %v not in a JIT region", t)
+		for _, t := range traces {
+			if !l.inJITRegion(t) {
 				continue
 			}
-
+			// The trace's machine code runs with CFRAME_SIZE_JIT + spadjust
+			// bytes below the C frame. A side trace's spadjust is already
+			// the absolute adjustment (at least its parent's, see
+			// asm_head_side), so it must not be added to the parent's.
+			// https://github.com/openresty/luajit2/blob/7952882d/src/lj_gdbjit.c#L784
 			stackDelta := uint64(t.spadjust) + uint64(cframeSizeJIT)
-			// If this is a side trace, we need to add the spadjust of the root trace but
-			// only if they are different.
-			//https://github.com/openresty/luajit2/blob/7952882d/src/lj_gdbjit.c#L597
-			if t.root != 0 && traces[t.root].spadjust != t.spadjust {
-				stackDelta += uint64(traces[t.root].spadjust) + uint64(cframeSizeJIT)
-			}
 			p, err := l.addTrace(ebpf, pid, t, uint64(g), stackDelta)
+			newPrefixes = append(newPrefixes, p...)
 			if err != nil {
 				log.Errorf("Error adding trace(%d): %v", t.traceno, err)
-				continue
 			}
-			newPrefixes = append(newPrefixes, p...)
 		}
 
-		log.Infof("LuaJIT traces for pid(%v) added: %d with %d prefixes and removed %d prefixes",
-			pid, len(traces), len(newPrefixes), len(prefixes))
+		logf("lj: traces for pid(%v) added: %d with %d prefixes and removed %d prefixes",
+			pid, len(traces), len(newPrefixes), removed)
 
 		l.prefixesByG[g] = newPrefixes
 		l.traceHashes[g] = hash
 	}
-	l.removeVMs(badVMs)
+	l.removeVMs(ebpf, pid, badVMs)
 	return nil
 }
 
-func (l *luajitInstance) removeVMs(gs []libpf.Address) {
+// inJITRegion checks that a trace lies entirely in a known JIT region.
+func (l *luajitInstance) inJITRegion(t trace) bool {
+	end := t.mcode + uint64(t.szmcode)
+	for reg := range l.jitRegions {
+		if t.mcode >= reg.start && t.mcode < reg.end {
+			if end > reg.end {
+				log.Errorf("trace %v end goes beyond JIT region, bad szmcode", t)
+				return false
+			}
+			return true
+		}
+	}
+	log.Errorf("trace %v not in a JIT region", t)
+	return false
+}
+
+// removeTraces deletes the eBPF mappings of all traces of VM g and returns
+// how many prefixes were removed.
+func (l *luajitInstance) removeTraces(ebpf interpreter.EbpfHandler, pid libpf.PID,
+	g libpf.Address) int {
+	prefixes := l.prefixesByG[g]
+	for _, prefix := range prefixes {
+		_ = ebpf.DeletePidInterpreterMapping(pid, prefix)
+	}
+	delete(l.prefixesByG, g)
+	delete(l.traceHashes, g)
+	return len(prefixes)
+}
+
+func (l *luajitInstance) removeVMs(ebpf interpreter.EbpfHandler, pid libpf.PID,
+	gs []libpf.Address) {
+	for _, g := range gs {
+		l.removeTraces(ebpf, pid, g)
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, g := range gs {
@@ -424,30 +451,56 @@ func (l *luajitInstance) getGCproto(pt libpf.Address) (*proto, error) {
 	if pt == 0 {
 		return nil, nil
 	}
-	if gc, ok := l.protos[pt]; ok {
+	if gc, ok := l.protos.Get(pt); ok {
 		return gc, nil
 	}
 	gc, err := newProto(l.rm, pt)
 	if err != nil {
 		return nil, err
 	}
-	l.protos[pt] = gc
+	l.protos.Add(pt, gc)
 	return gc, nil
 }
 
-// symbolizeFrame symbolizes the previous (up the stack)
+// noBCPos is NO_BCPOS, used by the eBPF unwinder when a bytecode position is
+// unknown.
+const noBCPos = ^uint32(0)
+
+// symbolizeFrame appends the frame for the function with GCproto ptAddr
+// (0 for a C or fast function), stopped at bytecode position pc and named
+// funcName by its caller.
 func (l *luajitInstance) symbolizeFrame(funcName string, ptAddr libpf.Address,
 	pc uint32, frames *libpf.Frames) error {
+	if ptAddr == 0 {
+		if funcName == "" {
+			funcName = "?"
+		}
+		frames.Append(&libpf.Frame{
+			Type:         libpf.LuaJITFrame,
+			FunctionName: libpf.Intern(funcName),
+			SourceFile:   libpf.Intern("[C]"),
+		})
+		return nil
+	}
 	pt, err := l.getGCproto(ptAddr)
 	if err != nil {
 		return err
 	}
-	line := pt.getLine(pc)
+	var line, offset uint32
+	if pc != noBCPos {
+		line = pt.getLine(pc)
+		if line >= pt.firstline {
+			offset = line - pt.firstline
+		}
+	}
 	fileName := pt.getName()
+	if funcName == "" {
+		funcName = pt.anonymousName()
+	}
 	logf("lj: [%x] %v+%v at %v:%v", ptAddr, funcName, pc, fileName, line)
 	frames.Append(&libpf.Frame{
 		Type:           libpf.LuaJITFrame,
-		FunctionOffset: pc,
+		FunctionOffset: offset,
 		FunctionName:   libpf.Intern(funcName),
 		SourceFile:     libpf.Intern(fileName),
 		SourceLine:     libpf.SourceLineno(line),
@@ -470,80 +523,44 @@ func (l *luajitInstance) Symbolize(frame libpf.EbpfFrame, frames *libpf.Frames, 
 		return interpreter.ErrMismatchInterpreterType
 	}
 
-	var funcName string
 	ljkind := frame.Data()
 	switch ljkind {
 	case support.LJNormalFrame:
 		if frame.NumVariables() < 3 {
 			return errors.New("LuaJIT normal frame not large enough")
 		}
-		callerPT := libpf.Address(frame.Variable(1))
-
-		pt, err := l.getGCproto(callerPT)
-		if err != nil {
-			return err
-		}
-
 		var0 := frame.Variable(0)
 		callerPC := uint32(var0 & 0xFFFFFFFF)
 		calleePC := uint32(var0 >> 32)
-		funcName, err := pt.getFunctionName(callerPC)
-		if err != nil {
-			return err
-		}
+		callerPT := libpf.Address(frame.Variable(1))
 		calleePT := libpf.Address(frame.Variable(2))
-		if err := l.symbolizeFrame(funcName, calleePT,
-			calleePC, frames); err != nil {
-			return err
-		}
 
-		return nil
-	case support.LJFFIFunc:
-		if frame.NumVariables() < 1 {
-			return errors.New("LuaJIT FFI frame not large enough")
+		// The callee is named after the call site in its caller, like
+		// lj_debug_funcname. Without a Lua caller it has no name.
+		var funcName string
+		if callerPT != 0 && callerPC != noBCPos {
+			// A broken caller only costs the callee its name.
+			if pt, err := l.getGCproto(callerPT); err != nil {
+				logf("lj: caller proto %x: %v", callerPT, err)
+			} else if funcName, err = pt.getFunctionName(callerPC); err != nil {
+				logf("lj: caller name %x:%d: %v", callerPT, callerPC, err)
+			}
 		}
-		funcId := libpf.Address(frame.Variable(0)) & 7
-		switch funcId {
-		case 0:
-			funcName = "lua-frame"
-		case 1:
-			funcName = "c-frame"
-		case 2:
-			funcName = "cont-frame"
-		case 3:
-			return errors.New("unexpected frame type 3")
-		case 4:
-			funcName = "lua-pframe"
-		case 5:
-			funcName = "cpcall"
-		case 6:
-			funcName = "ff-pcall"
-		case 7:
-			funcName = "ff-pcall-hook"
-		}
-		frames.Append(&libpf.Frame{
-			Type:         libpf.LuaJITFrame,
-			FunctionName: libpf.Intern("LuaJIT FFI: " + funcName),
-		})
-		return nil
+		return l.symbolizeFrame(funcName, calleePT, calleePC, frames)
 	case support.LJGReport:
 		if frame.NumVariables() < 1 {
 			return errors.New("LuaJIT G report frame not large enough")
 		}
 		g := libpf.Address(frame.Variable(0))
-		if g != 0 {
-			unseen := l.addVM(g)
-			if unseen {
-				log.Infof("New LuaJIT instance detected: %v", g)
-				if l.ebpf.CoredumpTest() {
-					return interpreter.ErrLJRestart
-				}
-			}
+		if g != 0 && l.addVM(g) {
+			log.Infof("New LuaJIT instance detected: %v", g)
+			// Map its traces now rather than on the next mapping change.
+			l.traceMu.Lock()
+			defer l.traceMu.Unlock()
+			return l.processVMs(l.ebpf, l.pid)
 		}
 		return nil
 	default:
 		return fmt.Errorf("unrecognized LuaJIT frame kind: %d", ljkind)
 	}
-
-	return nil
 }

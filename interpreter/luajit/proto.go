@@ -14,7 +14,7 @@ package luajit // import "go.opentelemetry.io/ebpf-profiler/interpreter/luajit"
 import (
 	"errors"
 	"fmt"
-	"unicode/utf8"
+	"strings"
 	"unsafe"
 
 	"go.opentelemetry.io/ebpf-profiler/libpf"
@@ -26,8 +26,14 @@ const (
 	sizeofGCstr   = 24
 	sizeofGCproto = 104
 	stringGCType  = 4
-	//https://github.com/openresty/luajit2/blob/7952882d/src/lj_def.h#L66
-	byteCodeMax = 1 << 26
+	// maxProtoSize caps GCproto.sizept, the size of the whole allocation
+	// including bytecode, constants and debug info, to keep memory use in
+	// check. Everything read from a proto must lie inside it. Larger protos
+	// are not parsed, so their frames are left without names and lines.
+	maxProtoSize = 1 << 20
+	// ljFR2 is LJ_FR2, the number of extra frame slots for 64-bit frame
+	// links. It is 1 on all GC64 builds, which are the only ones supported.
+	ljFR2 = 1
 )
 
 type GCobj struct {
@@ -94,6 +100,10 @@ func newProto(rm remotememory.RemoteMemory, pt libpf.Address) (*proto, error) {
 		return nil, err
 	}
 
+	if p.sizept < sizeofGCproto || p.sizept > maxProtoSize {
+		return nil, fmt.Errorf("invalid GCproto size %d", p.sizept)
+	}
+
 	// reading memory from a remote process is always dicey, validate
 	// we're looking at a GCproto object by checking that the debugging
 	// info pointers are valid internal pointers or NULL.
@@ -113,17 +123,20 @@ func newProto(rm remotememory.RemoteMemory, pt libpf.Address) (*proto, error) {
 	}
 
 	// string data is stored after the GCstr object
-	p.name = rm.String(p.chunkname + sizeofGCstr)
-	if !utf8.ValidString(p.name) {
-		return nil, errors.New("invalid chunkname string")
-	}
+	// Chunks loaded from a bytecode string without an explicit name use the
+	// bytecode itself as the chunkname, so it need not be valid UTF-8.
+	p.name = strings.ToValidUTF8(rm.String(p.chunkname+sizeofGCstr), "\uFFFD")
 
 	// This should never be empty string.
 	if p.name == "" {
 		return nil, errors.New("invalid chunkname string")
 	}
 
-	if p.sizebc == 0 || p.sizebc > byteCodeMax {
+	// The bytecode follows the GCproto header and comes before the
+	// constants and debug info.
+	// https://github.com/openresty/luajit2/blob/7952882d/src/lj_parse.c#L1583
+	bcEnd := pt + sizeofGCproto + libpf.Address(p.sizebc)*4
+	if p.sizebc == 0 || bcEnd > end || (hasDebugInfo && p.lineinfo < bcEnd) {
 		return nil, errors.New("invalid bytecode size")
 	}
 
@@ -141,6 +154,15 @@ func newProto(rm remotememory.RemoteMemory, pt libpf.Address) (*proto, error) {
 	// https://github.com/openresty/luajit2/blob/7952882d/src/lj_parse.c#L1420
 	if p.lineinfo != 0 && p.sizebc > 1 {
 		nli := p.sizebc - 1
+		width := uint32(4)
+		if p.numline < 256 {
+			width = 1
+		} else if p.numline < 65536 {
+			width = 2
+		}
+		if p.lineinfo+libpf.Address(nli*width) > p.uvinfo {
+			return nil, errors.New("invalid GCproto lineinfo size")
+		}
 		if p.numline < 256 {
 			p.lineinfo8 = make([]uint8, nli)
 			if err := rm.Read(p.lineinfo, pfunsafe.FromSlice(p.lineinfo8)); err != nil {
@@ -160,9 +182,14 @@ func newProto(rm remotememory.RemoteMemory, pt libpf.Address) (*proto, error) {
 	}
 
 	if p.sizekgc > 0 {
+		// The GC constants are the GCRefs just below k.
+		kgc := p.k - libpf.Address(p.sizekgc)*8
+		if p.k > end || kgc > p.k || kgc < bcEnd {
+			return nil, errors.New("invalid GCproto constant count")
+		}
 		objs := make([]libpf.Address, p.sizekgc)
 		p.constants = make([]string, p.sizekgc)
-		if err := rm.Read(p.k-libpf.Address(p.sizekgc*8), pfunsafe.FromSlice(objs)); err != nil {
+		if err := rm.Read(kgc, pfunsafe.FromSlice(objs)); err != nil {
 			return nil, err
 		}
 		for i, c := range objs {
@@ -225,8 +252,8 @@ const bcNumBitOps = 7
 // validateBytecode checks the opcodes so the bytecode helpers can index bcMode
 // without bounds checks, like LuaJIT does. The leading FUNC* header may use
 // either numbering and is rewritten to the one bcMode uses. The bitwise
-// opcodes are below BC__MAX and are looked up as the FUNC* opcodes they
-// alias, which LuaJIT never encounters there, so this only affects naming.
+// opcodes are below BC__MAX and alias the FUNC* entries in bcMode. They are
+// special cased in bcModeAIsDst as bcMode has no entries for them.
 func validateBytecode(bc []uint32) error {
 	if len(bc) == 0 {
 		return nil
@@ -336,15 +363,18 @@ restart:
 			case BC_GGET:
 				return p.getConstant(bcD(ins)), nil
 			case BC_TGETS:
-				method := p.getConstant(bcC(ins))
+				key := p.getConstant(bcC(ins))
 				table, err := p.getSlotName(pc, bcB(ins))
 				if err != nil {
 					return "", err
 				}
-				if table != "" {
-					return table + ":" + method, nil
+				if table == "" {
+					return key, nil
 				}
-				return method, nil
+				if p.isMethodLookup(pc, ins) {
+					return table + ":" + key, nil
+				}
+				return table + "." + key, nil
 			case BC_UGET:
 				return p.getUpvalueName(bcD(ins)), nil
 			default:
@@ -356,19 +386,43 @@ restart:
 	return "", nil
 }
 
-func (p *proto) getFunctionName(pc uint32) (string, error) {
-	if p == nil {
-		return "main", nil
+// isMethodLookup reports whether the TGETS instruction at pc looks up a
+// method for an obj:method() call, rather than a plain field. The parser
+// emits a MOV of the object into the self slot right before the TGETS.
+// https://github.com/openresty/luajit2/blob/7952882d/src/lj_debug.c#L281
+func (p *proto) isMethodLookup(pc, tgets uint32) bool {
+	if pc == 0 {
+		return false
 	}
-	if pc >= p.sizebc {
-		// TODO: can we get a better pc for JIT frames?
-		pc = 0
+	prev := p.bc[pc-1]
+	return bcOp(prev) == BC_MOV && bcA(prev) == bcA(tgets)+1+ljFR2 && bcD(prev) == bcB(tgets)
+}
+
+// getFunctionName returns the name of the function called by the
+// instruction at pc, or "" if it is unknown.
+// https://github.com/openresty/luajit2/blob/7952882d/src/lj_debug.c#L302
+func (p *proto) getFunctionName(pc uint32) (string, error) {
+	if p == nil || pc >= p.sizebc {
+		return "", nil
 	}
 	slot, metaname := getSlotOrMetaname(p.bc[pc])
 	if metaname != "" {
 		return metaname, nil
 	}
 	return p.getSlotName(pc, slot)
+}
+
+// anonymousName names a function that its caller can't name, the way
+// LuaJIT's tracebacks do.
+func (p *proto) anonymousName() string {
+	if p.firstline == 0 {
+		return "main chunk"
+	}
+	name := p.name
+	if len(name) > 0 && (name[0] == '@' || name[0] == '=') {
+		name = name[1:]
+	}
+	return fmt.Sprintf("function <%s:%d>", name, p.firstline)
 }
 
 // maxULEB128Len is the longest encoding of a uint32 as ULEB128.

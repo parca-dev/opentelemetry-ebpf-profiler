@@ -1,0 +1,52 @@
+{
+  "coredump-ref": "617128c8181b1ca46583aaccff92efbbcac5e457ce3e977ca1571cbd432eb258",
+  "threads": [
+    {
+      "lwp": 642611,
+      "frames": [
+        "spin+4 in @testsources/luajit/stacks.lua:18",
+        "function <testsources/luajit/stacks.lua:27>+1 in @testsources/luajit/stacks.lua:28",
+        "luajit+0x5cca6",
+        "luajit+0x5cd20",
+        "luajit+0x5d054",
+        "table.sort+0 in [C]:0",
+        "function <testsources/luajit/stacks.lua:26>+1 in @testsources/luajit/stacks.lua:27",
+        "pcall+0 in [C]:0",
+        "function <testsources/luajit/stacks.lua:25>+7 in @testsources/luajit/stacks.lua:32",
+        "main+1 in @testsources/luajit/stacks.lua:98",
+        "main chunk+100 in @testsources/luajit/stacks.lua:100",
+        "luajit+0x1f9d1",
+        "luajit+0x891a",
+        "luajit+0x9b5e",
+        "?+0 in [C]:0",
+        "luajit+0x1fa20",
+        "luajit+0x86fd",
+        "libc.so.6+0x2a1c9",
+        "libc.so.6+0x2a28a",
+        "luajit+0x87f4"
+      ]
+    }
+  ],
+  "modules": [
+    {
+      "ref": "6fe3a22a6e07d772a21c64432fd0e3ee10c815c4353c7e0608abee157c368859",
+      "local-path": "/opt/luajit2-7952882d/bin/luajit"
+    },
+    {
+      "ref": "755a371e86cc9f564ab54f66140747700fb0a103f698f659f2060f707897e09a",
+      "local-path": "/usr/lib/x86_64-linux-gnu/libc.so.6"
+    },
+    {
+      "ref": "d93224d2b0dab4247598be683adca02f5cf00586f99c187579cd7e92058fb7cb",
+      "local-path": "/usr/lib/x86_64-linux-gnu/libgcc_s.so.1"
+    },
+    {
+      "ref": "5dcc4d25466e29ca390ed6fabb371c69b65dff6fa4e91c34561057a020d6994a",
+      "local-path": "/usr/lib/x86_64-linux-gnu/libm.so.6"
+    },
+    {
+      "ref": "5fc0940888e9d2e1a00e66d6b1a559c36364ee867683652e1074fa576952cc3f",
+      "local-path": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
+    }
+  ]
+}

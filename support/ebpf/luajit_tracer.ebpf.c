@@ -126,27 +126,34 @@ static EBPF_INLINE TValue *frame_prevl(TValue *f, TValue frame_val)
   return f - delta;
 }
 
-// lj_debug_framepc for a function.  There's no easy way to look at this, basically
-// there's a bunch of places the return address is stored depending on the frame
-// type.
-// https://github.com/openresty/luajit2/blob/7952882d/src/lj_debug.c#L53
-static EBPF_INLINE ErrorCode lj_debug_framepc(
-  struct pt_regs *ctx, PerCPURecord *record, void *fn, u32 *startpc, TValue *prevframe, u32 *pc)
+// Reads the part of a GCfunc we need. Returns the bytecode start in *startpc for
+// Lua functions and NULL for C and fast functions.
+static EBPF_INLINE ErrorCode lj_func_startpc(void *fn, u32 **startpc)
 {
-  LJFuncPart *func = &record->luajitUnwindScratch.f;
-  if (bpf_probe_read_user(func, sizeof(LJFuncPart), (void **)fn + 1)) {
+  LJFuncPart f;
+  // +1 to skip the 8 byte GCHeader
+  if (bpf_probe_read_user(&f, sizeof(f), (void **)fn + 1)) {
     return ERR_LUAJIT_FRAME_READ;
   }
-  if (func->ffid != FF_LUA) { /* Cannot derive a PC for non-Lua functions. */
-    DEBUG_PRINT("lj: non-lua function %lx", (unsigned long)func->ffid);
-    *pc = NO_BCPOS;
-    return ERR_OK;
-  }
+  *startpc = f.ffid == FF_LUA ? (u32 *)f.pc : NULL;
+  return ERR_OK;
+}
+
+// lj_debug_framepc for a Lua function. `nextframe` is the frame of the function it
+// called, or NULL if it is the topmost frame of the Lua stack being walked.
+// https://github.com/openresty/luajit2/blob/7952882d/src/lj_debug.c#L53
+static EBPF_INLINE ErrorCode lj_debug_framepc(
+  struct pt_regs *ctx, PerCPURecord *record, u32 *startpc, TValue *nextframe, u32 *pc)
+{
   const u32 *ins = NULL;
-  if (prevframe == NULL) { /* Lua function on top. */
-    bool leaf_in_lua = (record->initialUnwinder == PROG_UNWIND_LUAJIT);
-    DEBUG_PRINT("lj: leaf_in_lua: %d", leaf_in_lua);
-    if (leaf_in_lua) {
+  *pc            = NO_BCPOS;
+  if (nextframe == NULL) { /* Lua function on top. */
+    LJUnwindState *st = &record->luajitUnwindState;
+    if (!st->past_leaf && record->initialUnwinder == PROG_UNWIND_LUAJIT) {
+      if (st->is_jit) {
+        // In a trace the PC register is not maintained.
+        return ERR_OK;
+      }
 #if defined(__x86_64__)
       ins = (u32 *)ctx->bx;
 #elif defined(__aarch64__)
@@ -157,207 +164,133 @@ static EBPF_INLINE ErrorCode lj_debug_framepc(
     } else {
       void *cf = cframe_raw(record->luajitUnwindScratch.L.cframe);
       if (cf == NULL) {
-        DEBUG_PRINT("lj: cframe null");
-        *pc = NO_BCPOS;
         return ERR_OK;
       }
-      void *pc_addr = cframe_pc_addr(cf);
-      void *L_addr  = cframe_L_addr(cf);
-      void *L_ptr;
-      if (bpf_probe_read_user(&ins, sizeof(void *), pc_addr)) {
+      if (bpf_probe_read_user(&ins, sizeof(void *), cframe_pc_addr(cf))) {
         DEBUG_PRINT("lj: pc_addr read failed");
         return ERR_LUAJIT_FRAME_READ;
       }
-      if (bpf_probe_read_user(&L_ptr, sizeof(void *), L_addr)) {
-        DEBUG_PRINT("lj: L_addr read failed");
-        return ERR_LUAJIT_FRAME_READ;
-      }
-      if (ins == (void *)record->luajitUnwindState.L_ptr || ins == NULL) {
-        DEBUG_PRINT("lj: ins == L or NULL");
-        *pc = NO_BCPOS;
+      if (ins == (void *)st->L_ptr || ins == NULL) {
         return ERR_OK;
       }
     }
   } else {
     TValue frame_val;
-    if (bpf_probe_read_user(&frame_val, sizeof(void *), prevframe)) {
-      DEBUG_PRINT("lj: frame_val 1 read failed");
+    if (bpf_probe_read_user(&frame_val, sizeof(void *), nextframe)) {
       return ERR_LUAJIT_FRAME_READ;
     }
     if (frame_islua(frame_val)) {
       ins = frame_pc(frame_val);
     } else if (frame_iscont(frame_val)) {
       // ins = frame_contpc(nextframe);
-      if (bpf_probe_read_user(&frame_val, sizeof(void *), prevframe - 2)) {
-        DEBUG_PRINT("lj: frame_val 3 read failed");
+      if (bpf_probe_read_user(&frame_val, sizeof(void *), nextframe - 2)) {
         return ERR_LUAJIT_FRAME_READ;
       }
       ins = frame_pc(frame_val);
     } else {
-      /* Lua function below errfunc/gc/hook: find cframe to get the PC. */
-      DEBUG_PRINT("lj: lua function below errfunc/gc/hook");
-      // This code is commented out because we haven't figured out how to test it.
-      //     void *cf = cframe_raw(record->luajitUnwindScratch.L.cframe);
-      //     TValue *f = record->luajitUnwindScratch.L.base-1;
-      // #define CFRAME_SEARCH_LOOPS 5
-      // #define CFRAME_SEARCH_LOOPS2 5
-
-      // #pragma unroll
-      //     for (int i = 0; i < CFRAME_SEARCH_LOOPS; i++) {
-      //       if (cf == NULL) {
-      //         *pc = NO_BCPOS;
-      //         return ERR_OK;
-      //       }
-      //       #pragma unroll
-      //       for (int j = 0; j < CFRAME_SEARCH_LOOPS2; j++) {
-      //         s32 *nresp = cframe_nres_addr(cf);
-      //         s32 nres;
-      //         bpf_probe_read_user(&nres, sizeof(s32), nresp);
-      //         if (f >= restorestack(record->luajitUnwindScratch.L, -nres))
-      //           break;
-      //         cf = cframe_raw(cframe_prev(cf));
-      //         if (cf == NULL) {
-      //           *pc = NO_BCPOS;
-      //           return ERR_OK;
-      //         }
-      //       }
-      //       if (f < prevframe)
-      //         break;
-      //       if (bpf_probe_read_user(&frame_val, sizeof(void*), prevframe)) {
-      //         DEBUG_PRINT("lj: frame_val 4 read failed");
-      //         return ERR_LUAJIT_FRAME_READ;
-      //       }
-      //       if (frame_islua(frame_val)) {
-      //         f = frame_prevl(f, frame_val);
-      //       } else {
-      //         if (frame_isc(frame_val) || (frame_iscont(frame_val) && frame_iscont_fficb(f)))
-      //           cf = cframe_raw(cframe_prev(cf));
-      //         f = frame_prevd(f,frame_val);
-      //       }
-      //     }
-      //     const u32 **insp = cframe_pc_addr(cf);
-      //     if (bpf_probe_read_user(&ins, sizeof(void*), insp)) {
-      //       DEBUG_PRINT("lj: ins read failed");
-      //       return ERR_LUAJIT_FRAME_READ;
-      //     }
-      if (!ins) {
-        *pc = NO_BCPOS;
-        return ERR_OK;
-      }
+      // Lua function below errfunc/gc/hook: LuaJIT finds the PC by searching the
+      // cframe chain. Not supported yet.
+      return ERR_OK;
     }
   }
   // startpc can be for a different function if we land on instructions where things aren't synced.
   // For instance the PC is up to date on the stack but jit_base wasn't updated yet.
-  DEBUG_PRINT("lj: ins: %lx, startpc: %lx", (u64)ins, (u64)startpc);
-  if (ins < startpc) {
-    DEBUG_PRINT("lj: ins < startpc, setting *pc = NO_BCPOS");
-    *pc = NO_BCPOS;
+  if (ins <= startpc) {
     return ERR_OK;
   }
   *pc = (u32)(ins - startpc - 1);
-  DEBUG_PRINT("ins, startpc good: setting *pc = %lx", (u64)*pc);
   return ERR_OK;
 }
 
-// For Lua we need the caller and callee to process a frame.
-// The callee_pt is a pointer to the GCproto of the function being called, the
-// callee_pc is an index into its bytecode. The caller_pt is the
-// GCproto of the calling function and the caller_pc is the index into its
-// bytecode which we will walk backwards in userland to figure out a name for the
-// callee. The callee_pc is for information purposes only, so the user can see where
-// execution was.
-static EBPF_INLINE ErrorCode lj_push_frame(
-  UnwindState *state, Trace *trace, u64 callee_pt, u64 caller_pt, u32 callee_pc, u32 caller_pc)
+// Emits a frame for the function in `frame`, called from the frame below it.
+//
+// The callee_pt is a pointer to the GCproto of the function, or 0 for C and fast
+// functions, and callee_pc is the index into its bytecode. The caller_pt and
+// caller_pc are the same for the calling Lua function (0 and NO_BCPOS if it was
+// called from C). Userland walks the caller's bytecode backwards from caller_pc
+// to name the callee, like lj_debug_funcname.
+// https://github.com/openresty/luajit2/blob/7952882d/src/lj_debug.c#L302
+static EBPF_INLINE ErrorCode lj_record_frame(
+  struct pt_regs *ctx, PerCPURecord *record, TValue *frame, TValue frame_val, TValue *nextframe)
 {
-  u64 *data =
-    push_frame(state, trace, FRAME_MARKER_LUAJIT, FRAME_FLAG_PID_SPECIFIC, LUAJIT_NORMAL_FRAME, 3);
+  if (frame_gc(frame) == obj2gco(record->luajitUnwindState.L_ptr)) {
+    DEBUG_PRINT("lj: skip dummy frame");
+    return ERR_OK; /* Skip dummy frames. See lj_err_optype_call(). */
+  }
+
+  ErrorCode err;
+  u32 *startpc;
+  if ((err = lj_func_startpc(frame_func(frame), &startpc))) {
+    return err;
+  }
+  u64 callee_pt = 0;
+  u32 callee_pc = NO_BCPOS;
+  if (startpc) {
+    // The bytecode is allocated after the GCproto.
+    callee_pt = (u64)startpc - GCPROTO_SIZE;
+    if ((err = lj_debug_framepc(ctx, record, startpc, nextframe, &callee_pc))) {
+      return err;
+    }
+  }
+
+  // A vararg function's real frame is below its vararg pseudo-frame.
+  if (frame_isvarg(frame_val)) {
+    frame = frame_prevd(frame, frame_val);
+    if (bpf_probe_read_user(&frame_val, sizeof(TValue), frame)) {
+      return ERR_LUAJIT_FRAME_READ;
+    }
+  }
+  u64 caller_pt = 0;
+  u32 caller_pc = NO_BCPOS;
+  TValue *pframe =
+    frame_islua(frame_val) ? frame_prevl(frame, frame_val) : frame_prevd(frame, frame_val);
+  if ((int)(pframe - record->luajitUnwindScratch.L.stack) > 2) {
+    if ((err = lj_func_startpc(frame_func(pframe), &startpc))) {
+      return err;
+    }
+    if (startpc) {
+      caller_pt = (u64)startpc - GCPROTO_SIZE;
+      if ((err = lj_debug_framepc(ctx, record, startpc, frame, &caller_pc))) {
+        return err;
+      }
+    }
+  }
+
+  DEBUG_PRINT("lj: frame callee %lx:%x", (unsigned long)callee_pt, callee_pc);
+  DEBUG_PRINT("lj: frame caller %lx:%x", (unsigned long)caller_pt, caller_pc);
+  u64 *data = push_frame(
+    &record->state,
+    &record->trace,
+    FRAME_MARKER_LUAJIT,
+    FRAME_FLAG_PID_SPECIFIC,
+    LUAJIT_NORMAL_FRAME,
+    3);
   if (!data)
     return ERR_STACK_LENGTH_EXCEEDED;
   data[0] = ((u64)callee_pc << 32) | caller_pc;
   data[1] = caller_pt;
   data[2] = callee_pt;
-
   return ERR_OK;
 }
 
-static EBPF_INLINE ErrorCode lj_record_frame(
-  struct pt_regs *ctx, PerCPURecord *record, TValue *frame, TValue frame_value, TValue *prevframe)
-{
-  LJScratchSpace *scr = &record->luajitUnwindScratch;
-  if (frame_isvarg(frame_value)) {
-    DEBUG_PRINT("lj: vararg frame");
-    return ERR_OK; /* Skip vararg frames. */
-  }
-  if (frame_gc(frame) == obj2gco(record->luajitUnwindState.L_ptr)) {
-    DEBUG_PRINT("lj: skip dummy frame");
-    return ERR_OK; /* Skip dummy frames. See lj_err_optype_call(). */
-  }
-  void *fn      = frame_func(frame);
-  LJFuncPart *f = &scr->f;
-  // +1 to skip the 8 byte GCHeader
-  if (bpf_probe_read_user(f, sizeof(LJFuncPart), (void **)fn + 1)) {
-    return ERR_LUAJIT_FRAME_READ;
-  }
-
-  if (f->ffid != FF_LUA) {
-    DEBUG_PRINT("lj: lj_record_frame: ffi function %lx", (unsigned long)f->ffid);
-    // We can't derive a name for this function, so we'll just emit a pseudo frame.
-    u64 *data = push_frame(
-      &record->state,
-      &record->trace,
-      FRAME_MARKER_LUAJIT,
-      FRAME_FLAG_PID_SPECIFIC,
-      LUAJIT_FFI_FUNC,
-      1);
-    if (!data)
-      return ERR_STACK_LENGTH_EXCEEDED;
-    data[0] = frame_value;
-  }
-
-  u32 *start_ip = (u32 *)f->pc;
-  // The bytecode is allocated after the GCproto.
-  void *proto   = (char *)f->pc - GCPROTO_SIZE;
-
-  u32 pc;
-  ErrorCode err = lj_debug_framepc(ctx, record, fn, start_ip, prevframe, &pc);
-  if (err) {
-    DEBUG_PRINT("lj: lj_debug_framepc err %u", err);
-    return err;
-  }
-  if (pc == NO_BCPOS) {
-    DEBUG_PRINT("lj: no bcpos");
-    pc = 0xffffff;
-  }
-  // Top frame, we can't emit anything yet because we don't know the caller PC but stash callee_pc
-  // for next time.
-  if (record->luajitUnwindState.prevframe == NULL) {
-    goto exit;
-  }
-
-  DEBUG_PRINT("lj: record frame callee %lx:%u", (unsigned long)scr->prev_proto, scr->prev_pc);
-  DEBUG_PRINT("lj: record frame caller %lx:%u", (unsigned long)proto, pc);
-  err = lj_push_frame(
-    &record->state, &record->trace, (u64)scr->prev_proto, (u64)proto, scr->prev_pc, pc);
-exit:
-  scr->prev_proto = proto;
-  scr->prev_pc    = pc;
-  return err;
-}
-
-// See:
-// https://github.com/openresty/luajit2/blob/7952882d/src/lj_frame.h#L33
+// Steps to the frame below `frame`. A vararg pseudo-frame and the real frame of the
+// same function below it count as one frame.
+// https://github.com/openresty/luajit2/blob/7952882d/src/lj_debug.c#L25
 static EBPF_INLINE ErrorCode lj_prev_frame(PerCPURecord *record, TValue frame_val)
 {
   TValue *frame = record->luajitUnwindState.frame;
+  if (frame_isvarg(frame_val)) {
+    // The real frame holds the return PC into the caller, so it is the
+    // `nextframe` of the caller.
+    frame = frame_prevd(frame, frame_val);
+    if (bpf_probe_read_user(&frame_val, sizeof(TValue), frame)) {
+      return ERR_LUAJIT_FRAME_READ;
+    }
+  }
+  record->luajitUnwindState.prevframe = frame;
   if (frame_islua(frame_val)) {
     frame = frame_prevl(frame, frame_val);
   } else {
-    frame = frame_prevd(frame, frame_val);
-  }
-  if (bpf_probe_read_user(&frame_val, sizeof(TValue), frame)) {
-    return ERR_LUAJIT_FRAME_READ;
-  }
-  if (frame_isvarg(frame_val)) {
     frame = frame_prevd(frame, frame_val);
   }
   record->luajitUnwindState.frame = frame;
@@ -408,6 +341,33 @@ unwind_native_frame(const LuaJITProcInfo *info, UnwindState *state, bool is_jit)
   return ERR_OK;
 }
 
+// Leaves the Lua stack of the current lua_State: skips over the VM's C frame and
+// hands over to the native unwinder. If the native unwinder reaches VM code again
+// (e.g. the thread that resumed a coroutine) the next Lua context is looked up from
+// scratch.
+static EBPF_INLINE ErrorCode
+lj_leave_context(PerCPURecord *record, const LuaJITProcInfo *info, int *next_unwinder)
+{
+  ErrorCode err;
+  LJUnwindState *st = &record->luajitUnwindState;
+  if ((err = unwind_native_frame(
+         info,
+         &record->state,
+         ((u32)(record->state.text_section_id >> 32)) == LUAJIT_JIT_MARKER))) {
+    return err;
+  }
+  st->frame     = NULL;
+  st->prevframe = NULL;
+  st->cframe    = NULL;
+  st->is_jit    = false;
+  st->past_leaf = true;
+  if ((err = get_next_unwinder_after_native_frame(record, next_unwinder)) != ERR_OK) {
+    *next_unwinder = PROG_UNWIND_STOP;
+    return err;
+  }
+  return ERR_OK;
+}
+
 // walk_luajit_stack walks the luajit stack by inspecting the frame values
 // and finding ones that indicate a function call frame. Code inspired by
 // lj_debug_frame.
@@ -415,10 +375,9 @@ unwind_native_frame(const LuaJITProcInfo *info, UnwindState *state, bool is_jit)
 static EBPF_INLINE ErrorCode walk_luajit_stack(
   struct pt_regs *ctx, PerCPURecord *record, const LuaJITProcInfo *info, int *next_unwinder)
 {
-  bool exitToNative = false;
   ErrorCode err;
+  LJUnwindState *st = &record->luajitUnwindState;
   LJState *L        = &record->luajitUnwindScratch.L;
-  TValue *prevframe = record->luajitUnwindState.prevframe;
 
   for (int i = 0; i < FRAMES_PER_WALK_LUAJIT_STACK; i++) {
     // A LuaJIT stack segment looks like this, where each cell is a TValue:
@@ -432,134 +391,73 @@ static EBPF_INLINE ErrorCode walk_luajit_stack(
     // In this diagram, `frame` points to our frame pointer (set below),
     // and BASE points to the bottom of the stack frame that is exposed to user code
     // (which can't access FUNC and PC).
-    // Every time Lua calls into C, it sets L->base appropriately and then never
-    // lets the C function read below it, so
-    // it effectively has its own isolated stack. But in reality,
-    // from the interpreter's perspective, these segments are concatenated into one array
-    // pointed to by the L->stack object.
     //
-    // For reasons of not-very-interesting internal implementation details,
-    // BASE must always be two elements above the bottom of the stack,
-    // even when the stack is logically empty. So whenever a new Lua state is created
-    // (e.g. via luaL_newstate() or lua_newthread()), the interpreter
-    // pushes two dummy values (see
-    // https://github.com/luajit/luajit/blob/659a6169/src/lj_state.c#L168-L180).
-    //
-    // Thus, when `diff` (set below) is <= 2, we've actually unwound past the logical
-    // root of the stack, which should never happen...
-    TValue *frame = (TValue *)(record->luajitUnwindState.frame);
-
-    int diff = (int)(frame - L->stack);
+    // The bottom two slots of every stack are dummy values pushed when the
+    // lua_State is created (see lj_state.c stack_init), so `diff <= 2` means we
+    // have walked every frame of this lua_State.
+    TValue *frame = st->frame;
+    int diff      = (int)(frame - L->stack);
     DEBUG_PRINT("lj: distance to bot: %d", diff);
-
     if (diff <= 2) {
-      // Need to clear 'frame' if we have more than one LuaJIT call on the stack,
-      // ie two different instances of LuaJIT, not sure if this happens in practice.
-      // While conceptually this makes sense its kind of an edge case and
-      // if we clear it we run into a situation where if we clear it and
-      // encounter another luajit interpreter frame we'll walk the same stack
-      // twice. This occurs in currently unsupported unhandled FFI callback use
-      // cases where we need to jump back to the native unwinder, the code below
-      // that does this is probably correct but its untested because we don't
-      // properly unwind LuaJIT FFI frames (which is a different kind of JIT).
-      // When that's fixed we can uncomment this and be more correct.
-      // record->luajitUnwindState.frame = NULL;
-
-      DEBUG_PRINT("lj: unwound past the end of the stack... this shouldn't happen");
-
-      // Let's try to continue anyway, to match the old behavior.
-
-      // We have processed all frames, send final frame which will just have
-      // a callee proto/pc and no caller proto/pc.  This is fine, we'll make one
-      // up, e.g. "main".
-      LJScratchSpace *scr = &record->luajitUnwindScratch;
-      if ((err = lj_push_frame(
-             &record->state, &record->trace, (u64)scr->prev_proto, (u64)0, scr->prev_pc, 0))) {
-        return err;
-      }
-      if (record->luajitUnwindState.is_jit) {
-        unwind_native_frame(info, &record->state, true);
-
-        if ((err = resolve_unwind_mapping(record, next_unwinder)) != ERR_OK) {
-          DEBUG_PRINT("lj: failed to walk over jit frame");
-          *next_unwinder = PROG_UNWIND_STOP;
-          return err;
-        }
-      }
-      DEBUG_PRINT("lj: end lua frame");
-      *next_unwinder = PROG_UNWIND_NATIVE;
-      return ERR_OK;
+      DEBUG_PRINT("lj: end of Lua stack");
+      return lj_leave_context(record, info, next_unwinder);
     }
 
     TValue frame_val;
     if (bpf_probe_read_user(&frame_val, sizeof(TValue), frame)) {
       return ERR_LUAJIT_FRAME_READ;
     }
-
-    // If we have a frame with its own C stack frame we need to exit to native unwinder.
-    // In addition, if this is the rootmost C stack, we are done with Lua entirely.
-    bool done_with_lua = false;
-    if (frame_typep(frame_val) == FRAME_CP) {
-      void *cf = record->luajitUnwindState.cframe;
-      if (cf == NULL) {
-        cf = record->luajitUnwindState.cframe = record->luajitUnwindScratch.L.cframe;
-      }
-      if (cf != NULL) {
-        void *prev    = cframe_prev(cframe_raw(cf));
-        done_with_lua = !prev;
-
-        unwind_native_frame(
-          info, &record->state, ((u32)(record->state.text_section_id >> 32)) == LUAJIT_JIT_MARKER);
-        if ((err = resolve_unwind_mapping(record, next_unwinder)) != ERR_OK) {
-          *next_unwinder = PROG_UNWIND_STOP;
-          return err;
-        }
-        DEBUG_PRINT(
-          "lj: walk_lua_stack: cframe encountered, leaving unwinder, %lx prev: %lx",
-          (unsigned long)cf,
-          (unsigned long)prev);
-        record->luajitUnwindState.cframe = prev;
-        *next_unwinder                   = PROG_UNWIND_NATIVE;
-
-        exitToNative = true;
-      }
-    }
-    if ((err = lj_record_frame(ctx, record, frame, frame_val, prevframe))) {
+    if ((err = lj_record_frame(ctx, record, frame, frame_val, st->prevframe))) {
       DEBUG_PRINT("lj: walk_lua_stack: lj_record_frame=%d", err);
       return err;
     }
-    if ((frame_iscont(frame_val) && frame_iscont_fficb(frame))) {
-      // If we have a callback from C into Lua switch to native unwinder.
-      // TODO: should we do the same for cpcall frames?
-      DEBUG_PRINT("lj: walk_lua_stack: continuation callback frame %lx", (unsigned long)frame_val);
-      // We want to record next Lua frame then exit to native.
-      exitToNative = true;
+
+    // A function called from C (lua_call, lua_pcall, lua_cpcall, coroutine
+    // resume, an FFI callback) runs on its own C frame, below which there is
+    // native code to unwind before the Lua frames further down.
+    TValue link = frame_val;
+    if (frame_isvarg(link)) {
+      if (bpf_probe_read_user(&link, sizeof(TValue), frame_prevd(frame, frame_val))) {
+        return ERR_LUAJIT_FRAME_READ;
+      }
     }
-    record->luajitUnwindState.prevframe = prevframe = frame;
+    bool from_c = frame_isc(link) || (frame_iscont(link) && frame_iscont_fficb(frame));
+
     if ((err = lj_prev_frame(record, frame_val))) {
       return err;
     }
-    if (exitToNative) {
-      // Let the native walker kick in now when we called into lua from C.
-      *next_unwinder = PROG_UNWIND_NATIVE;
-      if (done_with_lua) {
-        // We have processed all frames, send final frame which will just have
-        // a callee proto/pc and no caller proto/pc.  This is fine, we'll make one
-        // up, e.g. "main".
-        LJScratchSpace *scr = &record->luajitUnwindScratch;
-        if ((err = lj_push_frame(
-               &record->state, &record->trace, (u64)scr->prev_proto, (u64)0, scr->prev_pc, 0))) {
-          return err;
-        }
-      }
 
+    if (from_c) {
+      void *cf = st->cframe;
+      if (cf == NULL) {
+        cf = L->cframe;
+      }
+      void *prev = cf ? cframe_prev(cframe_raw(cf)) : NULL;
+      DEBUG_PRINT(
+        "lj: C frame boundary, cframe %lx prev %lx", (unsigned long)cf, (unsigned long)prev);
+      if (prev == NULL) {
+        // This was the outermost C frame of this lua_State.
+        return lj_leave_context(record, info, next_unwinder);
+      }
+      if ((err = unwind_native_frame(
+             info,
+             &record->state,
+             ((u32)(record->state.text_section_id >> 32)) == LUAJIT_JIT_MARKER))) {
+        return err;
+      }
+      if ((err = get_next_unwinder_after_native_frame(record, next_unwinder)) != ERR_OK) {
+        *next_unwinder = PROG_UNWIND_STOP;
+        return err;
+      }
+      // The native unwinder comes back here when it reaches the VM again.
+      st->cframe    = prev;
+      st->past_leaf = true;
       return ERR_OK;
     }
   }
 
   // We exhausted loops, come back for more!
   *next_unwinder = PROG_UNWIND_LUAJIT;
-
   return ERR_OK;
 }
 
@@ -637,7 +535,11 @@ find_context(struct pt_regs *ctx, PerCPURecord *record, const LuaJITProcInfo *in
     return ERR_LUAJIT_READ_LUA_CONTEXT;
   }
 
-  if (L_ptr != scr->G.cur_L) {
+  // The first context must be the running lua_State. A later one (the thread
+  // that resumed the coroutine we just walked) belongs to the same VM.
+  LJUnwindState *st = &record->luajitUnwindState;
+  bool valid        = st->past_leaf ? (st->G_ptr == G_ptr) : (L_ptr == scr->G.cur_L);
+  if (!valid) {
     DEBUG_PRINT(
       "lj: L context check failed: %lx != %lx", (unsigned long)L_ptr, (unsigned long)scr->G.cur_L);
     increment_metric(metricID_UnwindLuaJITErrLMismatch);
@@ -645,7 +547,14 @@ find_context(struct pt_regs *ctx, PerCPURecord *record, const LuaJITProcInfo *in
   }
 
   DEBUG_PRINT("lj: L context: %lx", (unsigned long)L_ptr);
-  record->luajitUnwindState.L_ptr = L_ptr;
+  st->L_ptr = L_ptr;
+  if (st->past_leaf) {
+    // Only the first context needs reporting, and the registers below
+    // describe the leaf.
+    record->luajitUnwindState.frame = scr->L.base - 1;
+    return ERR_OK;
+  }
+  st->G_ptr = G_ptr;
 
   // If we have valid context let's report it if we haven't mapped its traces yet.
   if (reportG) {

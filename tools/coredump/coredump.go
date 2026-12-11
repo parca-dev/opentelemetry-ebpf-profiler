@@ -194,25 +194,32 @@ func ExtractTracesWithInterpreters(ctx context.Context, pr process.Process, debu
 	}
 	manager.SynchronizeProcess(pr)
 
-	info := make([]ThreadInfo, 0, len(threadInfo))
-	for _, thread := range threadInfo {
-		if len(lwpFilter) > 0 {
-			if _, exists := lwpFilter[libpf.PID(thread.LWP)]; !exists {
-				continue
+	// Unwind everything twice and keep the second result. Symbolizing the
+	// first pass lets interpreters discover state that unwinding depends on,
+	// such as LuaJIT VMs and the JIT traces they map, as the agent would over
+	// successive samples.
+	var info []ThreadInfo
+	for range 2 {
+		info = make([]ThreadInfo, 0, len(threadInfo))
+		for _, thread := range threadInfo {
+			if len(lwpFilter) > 0 {
+				if _, exists := lwpFilter[libpf.PID(thread.LWP)]; !exists {
+					continue
+				}
 			}
-		}
 
-		// Get traces by calling ebpf code via CGO
-		if rc := C.unwind_traces(ebpfCtx.PIDandTGID, debugFlag, C.u64(thread.TPBase),
-			unsafe.Pointer(&thread.GPRegs[0])); rc != 0 {
-			return nil, fmt.Errorf("failed to unwind lwp %v: %v", thread.LWP, rc)
+			// Get traces by calling ebpf code via CGO
+			if rc := C.unwind_traces(ebpfCtx.PIDandTGID, debugFlag, C.u64(thread.TPBase),
+				unsafe.Pointer(&thread.GPRegs[0])); rc != 0 {
+				return nil, fmt.Errorf("failed to unwind lwp %v: %v", thread.LWP, rc)
+			}
+			// Symbolize traces with interpreter manager
+			manager.HandleTrace(&ebpfCtx.trace, nil)
+			info = append(info, ThreadInfo{
+				LWP:    thread.LWP,
+				Frames: traceReporter.frames,
+			})
 		}
-		// Symbolize traces with interpreter manager
-		manager.HandleTrace(&ebpfCtx.trace, nil)
-		info = append(info, ThreadInfo{
-			LWP:    thread.LWP,
-			Frames: traceReporter.frames,
-		})
 	}
 
 	return info, nil
