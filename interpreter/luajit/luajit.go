@@ -20,6 +20,8 @@ import (
 	"sync"
 	"unsafe"
 
+	"github.com/elastic/go-freelru"
+
 	"go.opentelemetry.io/ebpf-profiler/host"
 	"go.opentelemetry.io/ebpf-profiler/internal/log"
 	"go.opentelemetry.io/ebpf-profiler/interpreter"
@@ -64,7 +66,7 @@ type luajitData struct {
 type luajitInstance struct {
 	interpreter.InstanceStubs
 	rm         remotememory.RemoteMemory
-	protos     map[libpf.Address]*proto
+	protos     *freelru.LRU[libpf.Address, *proto]
 	jitRegions regionMap
 	pid        libpf.PID
 	ebpf       interpreter.EbpfHandler
@@ -106,10 +108,16 @@ func (d *luajitData) Attach(ebpf interpreter.EbpfHandler, pid libpf.PID, _ libpf
 		return nil, err
 	}
 
+	protos, err := freelru.New[libpf.Address, *proto](interpreter.LruFunctionCacheSize,
+		libpf.Address.Hash32)
+	if err != nil {
+		return nil, err
+	}
+
 	return &luajitInstance{rm: rm,
 		pid:         pid,
 		ebpf:        ebpf,
-		protos:      make(map[libpf.Address]*proto),
+		protos:      protos,
 		jitRegions:  make(regionMap),
 		prefixes:    make(map[regionKey][]lpm.Prefix),
 		prefixesByG: make(map[libpf.Address][]lpm.Prefix),
@@ -443,14 +451,14 @@ func (l *luajitInstance) getGCproto(pt libpf.Address) (*proto, error) {
 	if pt == 0 {
 		return nil, nil
 	}
-	if gc, ok := l.protos[pt]; ok {
+	if gc, ok := l.protos.Get(pt); ok {
 		return gc, nil
 	}
 	gc, err := newProto(l.rm, pt)
 	if err != nil {
 		return nil, err
 	}
-	l.protos[pt] = gc
+	l.protos.Add(pt, gc)
 	return gc, nil
 }
 
