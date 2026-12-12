@@ -713,63 +713,69 @@ const (
 	// Number of times updating an element in usdt_specs failed
 	IDUSDTSpecsUpdate = 313
 
+	// Number of times updating an element in exeIDToStackDeltaMeta failed
+	IDExeIDToStackDeltaMetaUpdate = 314
+
+	// Number of times deleting an element from exeIDToStackDeltaMeta failed
+	IDExeIDToStackDeltaMetaDelete = 315
+
 	// Number of successes adding native custom labels
-	IDUnwindNativeCustomLabelsAddSuccesses = 314
+	IDUnwindNativeCustomLabelsAddSuccesses = 316
 
 	// Number of attempts to read Node.js custom labels
-	IDUnwindNodeCustomLabelsAttempts = 315
+	IDUnwindNodeCustomLabelsAttempts = 317
 
 	// Number of successful reads of Node.js custom labels
-	IDUnwindNodeCustomLabelsSuccesses = 316
+	IDUnwindNodeCustomLabelsSuccesses = 318
 
 	// Number of failed attempts to read Node.js custom labels
-	IDUnwindNodeCustomLabelsFailures = 317
+	IDUnwindNodeCustomLabelsFailures = 319
 
 	// Number of GPU timing events waiting for matching traces
-	IDCudaTimesAwaitingTraces = 319
+	IDCudaTimesAwaitingTraces = 321
 
 	// Number of GPU traces waiting for matching timing events
-	IDCudaTracesAwaitingTimes = 320
+	IDCudaTracesAwaitingTimes = 322
 
 	// Number of GPU timing entries cleared due to threshold
-	IDCudaTimesCleared = 321
+	IDCudaTimesCleared = 323
 
 	// Number of GPU trace entries cleared due to threshold
-	IDCudaTracesCleared = 322
+	IDCudaTracesCleared = 324
 
 	// Number of failures to read LuaJIT context pointer
-	IDUnwindLuaJITErrNoContext = 323
+	IDUnwindLuaJITErrNoContext = 325
 
 	// Number of failures in context pointer validity check
-	IDUnwindLuaJITErrLMismatch = 324
+	IDUnwindLuaJITErrLMismatch = 326
 
 	// Number of pending PC sample events dropped at retention-window eviction (correlation trace never arrived)
-	IDCudaPendingPCSamplesEvicted = 325
+	IDCudaPendingPCSamplesEvicted = 327
 
 	// Number of failures to get TSD base for native custom labels
-	IDUnwindNativeCustomLabelsErrReadTsdBase = 326
+	IDUnwindNativeCustomLabelsErrReadTsdBase = 328
 
 	// Number of failures to read native custom labels thread-local object
-	IDUnwindNativeCustomLabelsErrReadData = 327
+	IDUnwindNativeCustomLabelsErrReadData = 329
 
 	// Number of failures to read native custom labels key buffer
-	IDUnwindNativeCustomLabelsErrReadKey = 328
+	IDUnwindNativeCustomLabelsErrReadKey = 330
 
 	// Number of failures to read native custom labels value buffer
-	IDUnwindNativeCustomLabelsErrReadValue = 329
+	IDUnwindNativeCustomLabelsErrReadValue = 331
 
 	// Number of successful reads of native custom labels
-	IDUnwindNativeCustomLabelsReadSuccesses = 330
+	IDUnwindNativeCustomLabelsReadSuccesses = 332
 
 	// Total number of failures to add native custom labels
-	IDUnwindNativeCustomLabelsAddErrors = 331
+	IDUnwindNativeCustomLabelsAddErrors = 333
 
 	// Number of cupti_events ringbuf reserve failures (GPU events dropped)
-	IDCUPTIEventsRingbufFull = 332
+	IDCUPTIEventsRingbufFull = 334
 
 	// Number of failed reads of a CUDA kernel name from process memory (name reported empty)
-	IDCudaKernelNameReadErrors = 333
+	IDCudaKernelNameReadErrors = 335
 
 	// max number of ID values, keep this as *last entry*
-	IDMax = 334
+	IDMax = 336
 )
