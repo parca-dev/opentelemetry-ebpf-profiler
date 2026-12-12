@@ -846,17 +846,19 @@ func loadRodataVars(coll *cebpf.CollectionSpec, kmod *kallsyms.Module, cfg *Conf
 // eBPF programs can produce and writes each ID into the corresponding
 // RODATA variable.
 func setOriginIDs(coll *cebpf.CollectionSpec, cfg *Config, origins *originRegistry) error {
-	sampling, err := origins.Register(&samples.TypeMetadata{
-		SampleTypes: []samples.SampleType{{
-			Type: "samples",
-			Unit: "count",
-			Period: &samples.Period{
-				Type:  "cpu",
-				Unit:  "nanoseconds",
-				Value: 1e9 / int64(cfg.SamplesPerSecond),
-			},
-		}},
-		AppendValues: samples.AppendFirstContextValue,
+	sampling, err := origins.Register(&OriginEntry{
+		Meta: &samples.TypeMetadata{
+			SampleTypes: []samples.SampleType{{
+				Type: "samples",
+				Unit: "count",
+				Period: &samples.Period{
+					Type:  "cpu",
+					Unit:  "nanoseconds",
+					Value: 1e9 / int64(cfg.SamplesPerSecond),
+				},
+			}},
+			AppendValues: samples.AppendFirstContextValue,
+		},
 	})
 	if err != nil {
 		return err
@@ -870,7 +872,7 @@ func setOriginIDs(coll *cebpf.CollectionSpec, cfg *Config, origins *originRegist
 	// synthesized in user space (interpreter/gpu) and carry their
 	// *samples.TypeMetadata directly, so they need no origin ID here.
 	if !cfg.InterpretersConfig.CUDA.IsDisabled() {
-		cuda, err := origins.Register(gpu.ProfileTypeCuda)
+		cuda, err := origins.Register(&OriginEntry{Meta: gpu.ProfileTypeCuda})
 		if err != nil {
 			return err
 		}
@@ -878,7 +880,7 @@ func setOriginIDs(coll *cebpf.CollectionSpec, cfg *Config, origins *originRegist
 			return fmt.Errorf("failed to set origin_id_cuda: %v", err)
 		}
 		// cuda_blocking_call traces: host time blocked in CUDA API calls.
-		blocking, err := origins.Register(gpu.ProfileTypeCudaBlocking)
+		blocking, err := origins.Register(&OriginEntry{Meta: gpu.ProfileTypeCudaBlocking})
 		if err != nil {
 			return err
 		}
