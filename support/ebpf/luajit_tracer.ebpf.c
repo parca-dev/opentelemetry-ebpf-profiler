@@ -686,6 +686,7 @@ find_context(struct pt_regs *ctx, PerCPURecord *record, const LuaJITProcInfo *in
   return ERR_OK;
 }
 
+SEC("multi/unwind_luajit")
 static EBPF_INLINE int unwind_luajit(struct pt_regs *ctx)
 {
   PerCPURecord *record = get_per_cpu_record();
@@ -718,4 +719,3 @@ exit:
   state->unwind_error = error;
   return tail_call(ctx, record, unwinder);
 }
-MULTI_USE_FUNC(unwind_luajit)
