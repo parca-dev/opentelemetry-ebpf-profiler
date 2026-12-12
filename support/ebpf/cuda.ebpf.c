@@ -27,7 +27,7 @@ int BPF_USDT(cuda_correlation, u32 correlation_id, s32 cbid)
   // Cast cbid to s32 first to get sign extension, then to u64
   u64 cuda_id = correlation_id + ((u64)cbid << 32);
 
-  PerCPURecord *record = prepare_trace(origin_id_cuda, pid, tid, 0, ts);
+  PerCPURecord *record __free(record) = prepare_trace(origin_id_cuda, pid, tid, 0, ts);
   if (!record) {
     return 0;
   }
@@ -74,7 +74,8 @@ int BPF_USDT(cuda_blocking_call, u64 start_ns, u64 end_ns, s32 cbid, u32 device_
 
   DEBUG_PRINT("cuda_blocking_call: cbid=%d weight_ns=%lu", cbid, weight_ns);
 
-  PerCPURecord *record = prepare_trace(origin_id_cuda_blocking, pid, tid, 0, bpf_ktime_get_ns());
+  PerCPURecord *record __free(record) =
+    prepare_trace(origin_id_cuda_blocking, pid, tid, 0, bpf_ktime_get_ns());
   if (!record) {
     return 0;
   }

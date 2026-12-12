@@ -64,7 +64,7 @@ const (
 const UnwindInfoMaxEntries = 0x8000
 
 const (
-	MetricIDBeginCumulative = 0x82
+	MetricIDBeginCumulative = 0x83
 )
 
 const (
@@ -623,5 +623,6 @@ var MetricsTranslation = []metrics.MetricID{
 	0x7f: metrics.IDUnwindThreadContextErrReadThreadCtxBuf,
 	0x80: metrics.IDUnwindThreadContextReadSuccesses,
 	0x81: metrics.IDUnwindThreadContextAttrsTruncated,
+	0x82: metrics.IDNestedEventDrop,
 	0x77: metrics.IDCUPTIEventsRingbufFull,
 }
