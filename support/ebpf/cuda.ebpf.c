@@ -35,8 +35,7 @@ int BPF_USDT(cuda_correlation, u32 correlation_id, s32 cbid)
   push_kernel_frames(ctx, trace);
   // Create a CUDA kernel frame ahead of the user stack; Symbolize will later
   // resolve the kernel name from the ID.
-  u64 *data =
-    push_frame(&record->state, trace, FRAME_MARKER_CUDA_KERNEL, FRAME_FLAG_PID_SPECIFIC, 0, 1);
+  u64 *data = push_frame(&record->state, trace, FRAME_MARKER_CUDA, FRAME_FLAG_PID_SPECIFIC, 0, 1);
   if (!data) {
     return 0;
   }

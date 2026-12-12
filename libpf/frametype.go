@@ -55,9 +55,12 @@ const (
 	BEAMFrame FrameType = support.FrameMarkerBEAM
 	// LuaJITFrame identifies the LuaJIT interpreter frames.
 	LuaJITFrame FrameType = support.FrameMarkerLuaJIT
-	// CUDAKernelFrame identifies CUDA kernel frames (upstream calls this CUDAFrame).
-	CUDAKernelFrame FrameType = support.FrameMarkerCUDAKernel
-	CUDAFrame       FrameType = CUDAKernelFrame
+	// CUDAFrame identifies CUDA frames.
+	CUDAFrame FrameType = support.FrameMarkerCUDA
+	// CUDAKernelFrame identifies CUDA kernel frames.
+	//
+	// Deprecated: use CUDAFrame.
+	CUDAKernelFrame FrameType = CUDAFrame
 	// CUDAPCFrame identifies a CUDA PC-sample frame: a function-relative kernel
 	// offset that the backend resolves per-function. The kernel's mangled name
 	// rides in the frame's system name so the backend can key the per-function

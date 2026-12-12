@@ -34,9 +34,10 @@
 #define FRAME_MARKER_BEAM        0xC
 // Indicates a LuaJIT frame
 #define FRAME_MARKER_LUAJIT      0xD
-// Indicates a CUDA frame (Parca calls this FRAME_MARKER_CUDA_KERNEL)
+// Indicates a CUDA frame
 #define FRAME_MARKER_CUDA        0xE
-#define FRAME_MARKER_CUDA_KERNEL 0xE
+// Legacy Parca name for FRAME_MARKER_CUDA.
+#define FRAME_MARKER_CUDA_KERNEL FRAME_MARKER_CUDA
 // Indicates a CUDA PC-sample frame (a function-relative kernel offset that the
 // backend resolves per-function). Synthesized in user space, never emitted by
 // eBPF, but defined here to keep the marker space shared and consistent.

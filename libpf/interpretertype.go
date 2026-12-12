@@ -37,8 +37,8 @@ const (
 	Go InterpreterType = support.FrameMarkerGo
 	// BEAM identifies the BEAM interpreter.
 	BEAM InterpreterType = support.FrameMarkerBEAM
-	// CUDA interpreter type for CUDA kernels.
-	CUDA InterpreterType = support.FrameMarkerCUDAKernel
+	// CUDA identifies CUDA code.
+	CUDA InterpreterType = support.FrameMarkerCUDA
 	// CUDAPC interpreter type for CUDA PC-sample frames.
 	CUDAPC InterpreterType = support.FrameMarkerCUDAPC
 )
@@ -85,7 +85,7 @@ var interpreterTypeToString = map[InterpreterType]string{
 	ThreadContext: "thread-context",
 	LuaJIT:        "luajit",
 	Go:            "go",
-	CUDA: "cuda",
+	CUDA:          "cuda",
 	// OTel SemConv has a single "cuda" frame type. PC-sample frames are told
 	// apart from kernel frames by their cubin mapping, not by frame type.
 	CUDAPC:       "cuda",
