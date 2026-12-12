@@ -3,7 +3,7 @@
 // cupti_bpf.h uses u32/u64 from types.h, so it must be included after it.
 #include "cupti_bpf.h"
 #include "tracemgmt.h"
-#include "usdt_args.h"
+#include <usdt_args.h>
 
 // origin_id_cuda is set during load time. It stays 0 when CUDA profiling is
 // disabled, which makes prepare_trace drop these traces.
