@@ -143,7 +143,6 @@ vanity-import-fix:
 	go tool $(GO_TOOLS) porto --skip-dirs "^(LICENSES|go).*" --include-internal -w .
 
 test: generate ebpf test-deps test-coredump
-	# Without CGO the symblib C-API bindings are skipped as having no Go files.
 	CGO_ENABLED=1 go test $(GO_FLAGS) -tags $(GO_TAGS) ./...
 
 test-coredump: generate ebpf
