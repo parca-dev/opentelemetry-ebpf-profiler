@@ -174,6 +174,17 @@ reset_merge_state() {
     rm -f "$GIT_DIR/index.lock"
     git merge --abort 2>/dev/null || git reset --merge 2>/dev/null || true
     rm -f "$GIT_DIR/index.lock"
+    if [[ -f "$GIT_DIR/MERGE_HEAD" ]] \
+       || ! git diff --quiet HEAD 2>/dev/null \
+       || ! git diff --cached --quiet HEAD 2>/dev/null; then
+        git reset --hard HEAD >/dev/null 2>&1 || true
+        rm -f "$GIT_DIR/index.lock"
+    fi
+    if [[ -f "$GIT_DIR/MERGE_HEAD" ]] \
+       || ! git diff --quiet HEAD 2>/dev/null \
+       || ! git diff --cached --quiet HEAD 2>/dev/null; then
+        die "reset_merge_state: failed to restore clean working tree at HEAD"
+    fi
 }
 
 # Non-destructive merge probe: attempt the merge, check whether it's
