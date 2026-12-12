@@ -277,8 +277,7 @@ func (pm *ProcessManager) symbolizeFrame(pid libpf.PID, data []uint64, frames *l
 		return nil
 	}
 
-	return fmt.Errorf("no matching interpreter instance (of len %d): %w",
-		len(pm.interpreters[pid]), errSymbolizationNotSupported)
+	return errSymbolizationNotSupported
 }
 
 func (pm *ProcessManager) appendKernelFrames(addrs []uint64, dst *libpf.Frames) (uint64, uint64) {
@@ -409,6 +408,13 @@ func (pm *ProcessManager) HandleTraceSync(raw []byte) error {
 	return nil
 }
 
+// UnloadUnusedExecutables removes all executables no longer mapped by any
+// process, without waiting for ExecutableUnloadDelay. For the coredump test
+// harness only.
+func (pm *ProcessManager) UnloadUnusedExecutables() error {
+	return pm.eim.CleanupUnused(0)
+}
+
 // copyAndValidateTrace copies a raw record into a pooled trace event and
 // validates it; a returned error indicates a layout-breaking record.
 func (pm *ProcessManager) copyAndValidateTrace(raw []byte) (*traceEvent, error) {
@@ -417,7 +423,8 @@ func (pm *ProcessManager) copyAndValidateTrace(raw []byte) (*traceEvent, error) 
 	}
 
 	e := pm.tracePool.Get().(*traceEvent)
-	*e = traceEvent{}
+	// Reset metadata fields while keeping the pooled raw backing slice.
+	*e = traceEvent{raw: e.raw}
 	e.recordLen = copy(e.rawBytes(), raw)
 	// Validate the copy, so validation and decoding always see the same bytes.
 	if err := validateRecord(e.rawBytes()[:e.recordLen]); err != nil {

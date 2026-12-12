@@ -83,6 +83,10 @@ func (h *testEbpfHandler) UpdateInterpreterOffsets(uint16, host.FileID, []util.R
 	return nil
 }
 
+func (h *testEbpfHandler) DeleteInterpreterOffsets(host.FileID) error {
+	return nil
+}
+
 func (h *testEbpfHandler) UpdateProcData(libpf.InterpreterType, libpf.PID, unsafe.Pointer) error {
 	return nil
 }
