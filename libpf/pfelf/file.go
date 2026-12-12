@@ -78,6 +78,11 @@ var (
 	// ErrNoteNotFound is returned by VisitNotes when no note made the visitor stop.
 	ErrNoteNotFound = errors.New("note not found")
 
+	// ErrNoSymbolHash is returned by LookupSymbol for a file without a dynamic
+	// symbol hash table, such as a fully static executable.
+	// parca: aliased to libpf.ErrNoSymbolHash so callers checking either sentinel match.
+	ErrNoSymbolHash = libpf.ErrNoSymbolHash
+
 	// errNoGoBuildinfo is returned when the ELF is not a Go executable.
 	errNoGoBuildinfo = errors.New("go buildinfo not found")
 
@@ -1315,7 +1320,7 @@ func (f *File) LookupSymbol(symbol libpf.SymbolName) (*libpf.Symbol, error) {
 			}
 		}
 	} else {
-		return nil, libpf.ErrNoSymbolHash
+		return nil, ErrNoSymbolHash
 	}
 
 	return nil, libpf.ErrSymbolNotFound

@@ -511,6 +511,7 @@ func determineSysConfig(coll *cebpf.CollectionSpec, maps map[string]*cebpf.Map,
 		!interpretersConfig.Python.IsDisabled() ||
 		!interpretersConfig.Ruby.IsDisabled() ||
 		!interpretersConfig.Go.IsLabelsDisabled() ||
+		!interpretersConfig.ThreadContext.IsDisabled() ||
 		// parca-only: resolves its label set through TLS.
 		!interpretersConfig.CustomLabels.IsDisabled()
 	err := parseBTF(vars, needTPBase, needProcessStartTime, pidNamespaceMode)
