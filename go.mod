@@ -20,7 +20,7 @@ require (
 	github.com/mdlayher/kobject v0.0.0-20200520190114-19ca17470d7d
 	github.com/minio/sha256-simd v1.0.1
 	github.com/moby/moby/api v1.56.1
-	github.com/open-telemetry/sig-profiling/profcheck v0.0.0-20261123101304-15c7c27d96c1
+	github.com/open-telemetry/sig-profiling/profcheck v0.0.0-20261124133540-a052b66d5ecd
 	github.com/parca-dev/oomprof v0.1.7
 	github.com/parca-dev/usdt v0.0.2
 	github.com/sirupsen/logrus v1.9.4
