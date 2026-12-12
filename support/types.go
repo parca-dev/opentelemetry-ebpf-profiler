@@ -24,9 +24,10 @@ const (
 	FrameMarkerDotnet     = 0xa
 	FrameMarkerLuaJIT     = 0xd
 	FrameMarkerBEAM       = 0xc
+	FrameMarkerGo         = 0xb
+	FrameMarkerCUDA       = 0xe
 	FrameMarkerCUDAKernel = 0xe
 	FrameMarkerCUDAPC     = 0xf
-	FrameMarkerGo         = 0xb
 )
 
 const (

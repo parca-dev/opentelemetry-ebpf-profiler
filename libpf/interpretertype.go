@@ -85,7 +85,7 @@ var interpreterTypeToString = map[InterpreterType]string{
 	ThreadContext: "thread-context",
 	LuaJIT:        "luajit",
 	Go:            "go",
-	CUDA:          "cuda",
+	CUDA: "cuda",
 	// OTel SemConv has a single "cuda" frame type. PC-sample frames are told
 	// apart from kernel frames by their cubin mapping, not by frame type.
 	CUDAPC:       "cuda",

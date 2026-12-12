@@ -32,9 +32,10 @@ const (
 	FrameMarkerDotnet     = C.FRAME_MARKER_DOTNET
 	FrameMarkerLuaJIT     = C.FRAME_MARKER_LUAJIT
 	FrameMarkerBEAM       = C.FRAME_MARKER_BEAM
+	FrameMarkerGo         = C.FRAME_MARKER_GO
+	FrameMarkerCUDA       = C.FRAME_MARKER_CUDA
 	FrameMarkerCUDAKernel = C.FRAME_MARKER_CUDA_KERNEL
 	FrameMarkerCUDAPC     = C.FRAME_MARKER_CUDA_PC
-	FrameMarkerGo         = C.FRAME_MARKER_GO
 )
 
 const (
