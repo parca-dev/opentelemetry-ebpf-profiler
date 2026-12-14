@@ -294,6 +294,10 @@ type SymbolizedCudaTrace struct {
 	// pcTraces/tracesAwaitingTimes. Used to measure wait time when the timing
 	// event arrives, or age at eviction. Unset when StoredAtNs is 0.
 	StoredAtNs int64
+
+	// lastKernelNs is when the latest kernel record matched this graph
+	// launch trace, or 0 if none has.
+	lastKernelNs int64
 }
 
 // CudaTraceOutput is a fully completed CUDA trace ready for reporting.
@@ -583,7 +587,8 @@ func (f *gpuTraceFixer) addSingleTrace(trace *libpf.Trace, meta *samples.TraceEv
 		f.maxCorrelationId = correlationID
 	}
 
-	// Always store for PC sample correlation, even if timing already arrived.
+	// Store for PC sample correlation, even if timing already arrived. Only
+	// a process that set PC sampling up can have PC samples to correlate.
 	nowNs := time.Now().UnixNano()
 	st := &SymbolizedCudaTrace{
 		Trace:         trace,
@@ -593,7 +598,9 @@ func (f *gpuTraceFixer) addSingleTrace(trace *libpf.Trace, meta *samples.TraceEv
 		CBID:          cbid,
 		StoredAtNs:    nowNs,
 	}
-	f.pcTraces[correlationID] = st
+	if pcSamplingSetUp(meta.PID) {
+		f.pcTraces[correlationID] = st
+	}
 
 	// Resolve any PC samples that arrived before this trace.  Emit all of them
 	// from a single goroutine — spawning one per sample would burn scheduler
@@ -630,8 +637,8 @@ func (f *gpuTraceFixer) addSingleTrace(trace *libpf.Trace, meta *samples.TraceEv
 		return out, true
 	}
 
-	// Store trace for future timing events (reuse the pcTraces entry).
-	f.tracesAwaitingTimes[correlationID] = f.pcTraces[correlationID]
+	// Store trace for future timing events.
+	f.tracesAwaitingTimes[correlationID] = st
 	return CudaTraceOutput{}, false
 }
 
@@ -650,6 +657,7 @@ func (f *gpuTraceFixer) addGraphTrace(trace *libpf.Trace, meta *samples.TraceEve
 
 	nowNs := time.Now().UnixNano()
 	var outputs []CudaTraceOutput
+	var lastKernelNs int64
 	evs, ok := f.timesAwaitingTraces[correlationID]
 	if ok && len(evs) > 0 {
 		if waitLogEnabled {
@@ -666,6 +674,7 @@ func (f *gpuTraceFixer) addGraphTrace(trace *libpf.Trace, meta *samples.TraceEve
 		}
 		delete(f.timesAwaitingTraces, correlationID)
 		delete(f.timesStoredAtNs, correlationID)
+		lastKernelNs = nowNs
 	}
 
 	// Always store for future timing events
@@ -676,9 +685,12 @@ func (f *gpuTraceFixer) addGraphTrace(trace *libpf.Trace, meta *samples.TraceEve
 		CorrelationID: correlationID,
 		CBID:          cbid,
 		StoredAtNs:    nowNs,
+		lastKernelNs:  lastKernelNs,
 	}
 	f.tracesAwaitingTimes[correlationID] = st
-	f.pcTraces[correlationID] = st
+	if pcSamplingSetUp(meta.PID) {
+		f.pcTraces[correlationID] = st
+	}
 	return outputs
 }
 
@@ -698,6 +710,8 @@ func (f *gpuTraceFixer) addTime(ev *CuptiKernelEvent) (CudaTraceOutput, bool) {
 		}
 		if ev.Graph == 0 {
 			delete(f.tracesAwaitingTimes, ev.Id)
+		} else {
+			st.lastKernelNs = time.Now().UnixNano()
 		}
 		return f.prepTrace(st.Trace, st.Meta, st.CUDAFrameIdx, ev), true
 	}
@@ -836,6 +850,13 @@ type fixerStats struct {
 // PyTorch ~5K kernels/sec, where 5K correlation IDs are ~1 second.)
 const maxEntryAge = 60 * time.Second
 
+// graphKernelWait is how long a graph launch trace that already matched a
+// kernel record stays in tracesAwaitingTimes after its latest one. A
+// graph's kernel records reach the agent within a few CUPTI flushes (every
+// second) and agent batch flushes (every 2 s) of each other, so a matched
+// trace no longer needs to wait maxEntryAge for more.
+const graphKernelWait = 5 * time.Second
+
 const (
 	clearTriggerThreshold = 100000
 	retentionWindow       = 50000
@@ -885,10 +906,18 @@ func (f *gpuTraceFixer) maybeClear() fixerStats {
 // map-size thresholds, those outside retentionWindow. Caller must hold f.mu.
 func (f *gpuTraceFixer) clearAt(nowNs int64) fixerStats {
 	timesLen := len(f.timesAwaitingTraces)
-	tracesLen := len(f.tracesAwaitingTimes)
+	// A graph launch trace that matched a kernel record is kept only for
+	// more of the graph's kernels: it isn't awaiting, and its eviction
+	// isn't a cleared trace.
+	tracesLen := 0
+	for _, st := range f.tracesAwaitingTimes {
+		if st.lastKernelNs == 0 {
+			tracesLen++
+		}
+	}
 	stats := fixerStats{timesLen: timesLen, tracesLen: tracesLen}
 
-	overThreshold := timesLen > clearTriggerThreshold || tracesLen > clearTriggerThreshold ||
+	overThreshold := timesLen > clearTriggerThreshold || len(f.tracesAwaitingTimes) > clearTriggerThreshold ||
 		len(f.pcTraces) > clearTriggerThreshold || len(f.pendingPCSamples) > clearTriggerThreshold
 	cutoffNs := nowNs - maxEntryAge.Nanoseconds()
 	evict := func(k uint32, storedAtNs int64) bool {
@@ -913,10 +942,18 @@ func (f *gpuTraceFixer) clearAt(nowNs int64) fixerStats {
 		delete(f.timesAwaitingTraces, k)
 		delete(f.timesStoredAtNs, k)
 	}
+	graphCutoffNs := nowNs - graphKernelWait.Nanoseconds()
 	for k, st := range f.tracesAwaitingTimes {
+		if st.lastKernelNs != 0 {
+			if st.lastKernelNs < graphCutoffNs || evict(k, st.StoredAtNs) {
+				delete(f.tracesAwaitingTimes, k)
+			}
+			continue
+		}
 		if !evict(k, st.StoredAtNs) {
 			continue
 		}
+		stats.tracesCleared++
 		if waitLogEnabled {
 			logWait("trace_aw_time", "evicted", nowNs-st.StoredAtNs, k,
 				uint32(st.Meta.PID))
@@ -951,7 +988,6 @@ func (f *gpuTraceFixer) clearAt(nowNs int64) fixerStats {
 	}
 
 	stats.timesCleared = timesLen - len(f.timesAwaitingTraces)
-	stats.tracesCleared = tracesLen - len(f.tracesAwaitingTimes)
 	return stats
 }
 

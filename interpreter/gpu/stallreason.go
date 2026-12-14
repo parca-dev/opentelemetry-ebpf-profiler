@@ -56,3 +56,11 @@ func LookupStallReason(pid uint32, index uint32) libpf.String {
 func DeleteStallReasonMap(pid uint32) {
 	stallReasonMaps.Delete(pid)
 }
+
+// pcSamplingSetUp reports whether pid has set PC sampling up: parcagpu
+// builds and emits the stall reason map only once PC sampling is enabled on
+// one of the process's contexts.
+func pcSamplingSetUp(pid libpf.PID) bool {
+	_, ok := stallReasonMaps.Load(uint32(pid))
+	return ok
+}
