@@ -13,40 +13,14 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"go.opentelemetry.io/ebpf-profiler/host"
 	"go.opentelemetry.io/ebpf-profiler/interpreter/interpreterconfig"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/libpf/pfelf"
 	"go.opentelemetry.io/ebpf-profiler/nativeunwind"
 	sdtypes "go.opentelemetry.io/ebpf-profiler/nativeunwind/stackdeltatypes"
 	"go.opentelemetry.io/ebpf-profiler/process"
-	pmebpf "go.opentelemetry.io/ebpf-profiler/processmanager/ebpfapi"
 	"go.opentelemetry.io/ebpf-profiler/times"
 )
-
-// pageCountingEbpfHandler counts the stack delta pages currently in the eBPF map.
-type pageCountingEbpfHandler struct {
-	testEbpfHandler
-	pages int
-}
-
-func (h *pageCountingEbpfHandler) UpdateExeIDToStackDeltas(
-	host.FileID, []pmebpf.StackDeltaEBPF,
-) (uint16, error) {
-	return 1, nil
-}
-
-func (h *pageCountingEbpfHandler) UpdateStackDeltaPages(_ host.FileID, numDeltasPerPage []uint16,
-	_ uint16, _ uint64,
-) error {
-	h.pages += len(numDeltasPerPage)
-	return nil
-}
-
-func (h *pageCountingEbpfHandler) DeleteStackDeltaPage(host.FileID, uint64) error {
-	h.pages--
-	return nil
-}
 
 // oneBlockDeltaProvider returns the same stack deltas for every file.
 type oneBlockDeltaProvider struct{}
@@ -101,7 +75,7 @@ func TestSynchronizeProcessReleasesExecutablesOfAFailedMappingsRead(t *testing.T
 		"main thread exited, other thread unreadable": process.ErrNoMappings,
 	} {
 		t.Run(name, func(t *testing.T) {
-			ebpf := &pageCountingEbpfHandler{}
+			ebpf := &testEbpfHandler{}
 			pm, err := New(t.Context(), Config{
 				InterpretersConfig:    interpreterconfig.NoInterpreters(),
 				MonitorInterval:       time.Hour,
@@ -127,12 +101,12 @@ func TestSynchronizeProcessReleasesExecutablesOfAFailedMappingsRead(t *testing.T
 				elfPath: elfPath,
 				iterErr: iterErr,
 			})
-			require.Equal(t, 1, ebpf.pages, "the mapping's stack deltas were not loaded")
+			require.Equal(t, 1, ebpf.stackDeltaPages, "the mapping's stack deltas were not loaded")
 
 			pm.processPIDExit(123)
 			pm.ProcessedUntil(times.GetKTime())
 			require.NoError(t, pm.eim.CleanupUnused(0))
-			require.Zero(t, ebpf.pages,
+			require.Zero(t, ebpf.stackDeltaPages,
 				"stack delta pages of a mapping from a failed read stay in the eBPF map")
 		})
 	}

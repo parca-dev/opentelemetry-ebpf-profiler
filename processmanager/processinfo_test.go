@@ -71,6 +71,10 @@ type testEbpfHandler struct {
 	// interface (AttachUSDTProbes, UpdateProgArray, ...) that this double does
 	// not exercise. Methods defined below override it.
 	interpreter.EbpfHandlerStubs
+
+	// stackDeltaPages counts the stack delta pages currently in the eBPF maps.
+	stackDeltaPages int
+
 	pidPageMappingInfoUpdates []struct {
 		pid    libpf.PID
 		prefix lpm.Prefix
@@ -110,18 +114,23 @@ func (h *testEbpfHandler) UpdateUnwindInfo(uint16, sdtypes.UnwindInfo) error {
 func (h *testEbpfHandler) UpdateExeIDToStackDeltas(
 	host.FileID, []pmebpf.StackDeltaEBPF,
 ) (uint16, error) {
-	return 0, nil
+	// A zero map ID means no stack deltas were loaded, so the manager would never unload them.
+	return 1, nil
 }
 
 func (h *testEbpfHandler) DeleteExeIDToStackDeltas(host.FileID, uint16) error {
 	return nil
 }
 
-func (h *testEbpfHandler) UpdateStackDeltaPages(host.FileID, []uint16, uint16, uint64) error {
+func (h *testEbpfHandler) UpdateStackDeltaPages(_ host.FileID, numDeltasPerPage []uint16,
+	_ uint16, _ uint64,
+) error {
+	h.stackDeltaPages += len(numDeltasPerPage)
 	return nil
 }
 
 func (h *testEbpfHandler) DeleteStackDeltaPage(host.FileID, uint64) error {
+	h.stackDeltaPages--
 	return nil
 }
 
