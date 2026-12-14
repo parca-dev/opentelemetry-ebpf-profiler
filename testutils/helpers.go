@@ -67,15 +67,17 @@ func StartTracer(ctx context.Context, t *testing.T, interpreters interpreterconf
 	tr := &traceReporter{
 		traceEventChan: traceCh,
 	}
-	return traceCh, StartTracerWithReporter(ctx, t, interpreters, printBpfLogs, tr)
+	return traceCh, StartTracerWithReporter(ctx, t, interpreters, printBpfLogs, tr,
+		tracer.PIDNamespaceTranslationModeNone)
 }
 
 // StartTracerWithReporter is StartTracer with the caller's TraceReporter, for
 // tests that must read a trace event while it is valid (ContextValues alias
-// a pooled trace) or must not block the tracer.
+// a pooled trace) or must not block the tracer, and with the given PID
+// namespace translation mode.
 func StartTracerWithReporter(ctx context.Context, t *testing.T,
 	interpreters interpreterconfig.Config, printBpfLogs bool,
-	tr reporter.TraceReporter) *tracer.Tracer {
+	tr reporter.TraceReporter, pidNamespaceMode tracer.PIDNamespaceTranslationMode) *tracer.Tracer {
 	t.Helper()
 	InitializeMetrics()
 
@@ -87,6 +89,8 @@ func StartTracerWithReporter(ctx context.Context, t *testing.T,
 		ProbabilisticInterval:  100,
 		ProbabilisticThreshold: 100,
 		VerboseMode:            true,
+
+		PIDNamespaceTranslationMode: pidNamespaceMode,
 	})
 	require.NoError(t, err)
 

@@ -8,10 +8,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"flag"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -25,10 +28,16 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/libpf/pfelf"
 	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 	"go.opentelemetry.io/ebpf-profiler/testutils"
+	"go.opentelemetry.io/ebpf-profiler/tracer"
 	"go.opentelemetry.io/ebpf-profiler/util"
 )
 
 var soPath = flag.String("so-path", "/libparcagpucupti.so", "path to libparcagpucupti.so")
+
+// inPIDNamespace is set in the child that TestCUDAEndToEndPIDNamespace starts
+// in its own PID and mount namespaces.
+var inPIDNamespace = flag.Bool("in-pid-namespace", false,
+	"run as the child of TestCUDAEndToEndPIDNamespace")
 
 // libparcagpucupti.so is loaded at most once per process: dlclose does not unmap
 // it and InitializeInjection only registers its CUPTI callbacks on the first call.
@@ -39,6 +48,19 @@ var (
 
 func TestMain(m *testing.M) {
 	flag.Parse()
+
+	if *inPIDNamespace {
+		// Mount a procfs for the new PID namespace, so that /proc shows the
+		// PIDs the tracer translates into, as in a container.
+		if err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
+			fmt.Fprintf(os.Stderr, "make mounts private: %v\n", err)
+			os.Exit(1)
+		}
+		if err := syscall.Mount("proc", "/proc", "proc", 0, ""); err != nil {
+			fmt.Fprintf(os.Stderr, "mount procfs: %v\n", err)
+			os.Exit(1)
+		}
+	}
 
 	code := m.Run()
 
@@ -95,7 +117,10 @@ func hasBuildNote(t *testing.T, path string) bool {
 //     event that the new mapping generates.
 //  4. Verify GPU interpreter instance is attached, then simulate kernel launches
 //     and check that timing events arrive on the perf buffer.
-func runEndToEnd(t *testing.T, multiProbe bool) {
+//
+// Events must carry the PID the tracer tracks the process under, which is the
+// PID in the tracer's namespace when pidNamespaceMode translates PIDs.
+func runEndToEnd(t *testing.T, multiProbe bool, pidNamespaceMode tracer.PIDNamespaceTranslationMode) {
 	t.Helper()
 
 	if !multiProbe {
@@ -114,7 +139,8 @@ func runEndToEnd(t *testing.T, multiProbe bool) {
 	interpreters.Go.Disabled = false
 
 	blocking := &blockingReporter{}
-	trc := testutils.StartTracerWithReporter(ctx, t, interpreters, false, blocking)
+	trc := testutils.StartTracerWithReporter(ctx, t, interpreters, false, blocking,
+		pidNamespaceMode)
 	defer trc.Close()
 
 	// Only the first test to run loads the library after the initial sync; later
@@ -417,7 +443,7 @@ func TestCUDAEndToEndSingleShot(t *testing.T) {
 		t.Skip("requires kernel support for bpf_get_attach_cookie (5.15+)")
 	}
 
-	runEndToEnd(t, false)
+	runEndToEnd(t, false, tracer.PIDNamespaceTranslationModeNone)
 }
 
 // TestCUDAEndToEndMultiProbe verifies that CUDA USDT probes fire correctly
@@ -433,5 +459,36 @@ func TestCUDAEndToEndMultiProbe(t *testing.T) {
 		t.Skip("requires kernel support for uprobe multi-attach (6.6+)")
 	}
 
-	runEndToEnd(t, true)
+	runEndToEnd(t, true, tracer.PIDNamespaceTranslationModeNone)
+}
+
+// TestCUDAEndToEndPIDNamespace runs the end-to-end flow with the tracer in its
+// own PID namespace and PID namespace translation in exact mode, as in a
+// container. The test reruns itself as PID 1 of a new PID namespace, where
+// the CUDA events must carry PID 1 rather than the host PID.
+func TestCUDAEndToEndPIDNamespace(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("requires root to load eBPF programs")
+	}
+	if !util.HasBpfGetAttachCookie() {
+		t.Skip("requires kernel support for bpf_get_attach_cookie (5.15+)")
+	}
+
+	if !*inPIDNamespace {
+		soAbs, err := filepath.Abs(*soPath)
+		require.NoError(t, err)
+		cmd := exec.Command(os.Args[0], "-test.v",
+			"-test.run=^TestCUDAEndToEndPIDNamespace$",
+			"-so-path="+soAbs, "-in-pid-namespace")
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Cloneflags: syscall.CLONE_NEWPID | syscall.CLONE_NEWNS,
+		}
+		output, err := cmd.CombinedOutput()
+		t.Logf("child output:\n%s", output)
+		require.NoError(t, err, "test in a PID namespace failed")
+		return
+	}
+
+	require.Equal(t, 1, os.Getpid(), "the child must be PID 1 of its namespace")
+	runEndToEnd(t, util.HasMultiUprobeSupport(), tracer.PIDNamespaceTranslationModeExact)
 }
