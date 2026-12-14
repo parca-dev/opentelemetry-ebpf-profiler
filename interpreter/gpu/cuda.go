@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unique"
@@ -277,7 +278,8 @@ type CuptiGpuConfigEvent struct {
 }
 
 var (
-	// gpuFixers maps PID to gpuTraceFixer
+	// gpuFixers maps PID to *gpuTraceFixer. Use lockFixer to get or create
+	// one.
 	gpuFixers sync.Map
 )
 
@@ -324,7 +326,7 @@ type gpuTraceFixer struct {
 
 	// pcTraces keeps recently received traces available for PC sample correlation.
 	// Unlike tracesAwaitingTimes, entries here are not consumed when timing arrives.
-	// Cleaned up by the same threshold-based logic in maybeClear.
+	// Cleaned up by the same age and threshold logic in clearAt.
 	pcTraces map[uint32]*SymbolizedCudaTrace
 
 	// pendingPCSamples stores PC samples that arrived before their correlation
@@ -332,8 +334,15 @@ type gpuTraceFixer struct {
 	pendingPCSamples map[uint32][]pendingPCSample
 
 	// pcSampleHasDevice is whether this pid's pc_sample_batch probe carries the
-	// deviceId argument (resolved once at Attach).
-	pcSampleHasDevice bool
+	// deviceId argument (set at Attach).
+	pcSampleHasDevice atomic.Bool
+
+	// attached is set once Attach ran for this PID. Until then the fixer
+	// exists only because the PID's events arrived first (see lockFixer).
+	attached bool
+	// removed is set when the fixer left gpuFixers; lockFixer then retries
+	// with a new one.
+	removed bool
 }
 
 type pendingPCSample struct {
@@ -342,15 +351,59 @@ type pendingPCSample struct {
 	arrivalNs int64 // time.Now().UnixNano() when this sample was buffered
 }
 
-func newGpuTraceFixer(pcSampleHasDevice bool) *gpuTraceFixer {
+func newGpuTraceFixer() *gpuTraceFixer {
 	return &gpuTraceFixer{
 		timesAwaitingTraces: make(map[uint32][]CuptiKernelEvent),
 		tracesAwaitingTimes: make(map[uint32]*SymbolizedCudaTrace),
 		timesStoredAtNs:     make(map[uint32]int64),
 		pcTraces:            make(map[uint32]*SymbolizedCudaTrace),
 		pendingPCSamples:    make(map[uint32][]pendingPCSample),
-		pcSampleHasDevice:   pcSampleHasDevice,
 	}
+}
+
+// lockFixer returns pid's fixer with its mutex held, creating the fixer if
+// pid has none. The USDT probes are attached once per library file, so they
+// fire for every process that maps it, including processes the process
+// manager hasn't synced yet: their Attach can run a second or more after
+// their first events. Creating the fixer here keeps those events instead of
+// dropping them, and Attach takes the fixer over. A fixer whose PID never
+// gets attached (it exited first, or these are its last events after
+// Detach) is removed by sweepFixers once its entries have aged out.
+func lockFixer(pid libpf.PID) *gpuTraceFixer {
+	for {
+		v, ok := gpuFixers.Load(pid)
+		if !ok {
+			v, _ = gpuFixers.LoadOrStore(pid, newGpuTraceFixer())
+		}
+		f := v.(*gpuTraceFixer)
+		f.mu.Lock()
+		if !f.removed {
+			return f
+		}
+		f.mu.Unlock()
+	}
+}
+
+// attachFixer marks pid's fixer attached, keeping any events that arrived
+// before Attach.
+func attachFixer(pid libpf.PID, pcSampleHasDevice bool) {
+	f := lockFixer(pid)
+	f.attached = true
+	f.pcSampleHasDevice.Store(pcSampleHasDevice)
+	f.mu.Unlock()
+}
+
+// detachFixer drops pid's fixer and what it holds.
+func detachFixer(pid libpf.PID) {
+	v, ok := gpuFixers.Load(pid)
+	if !ok {
+		return
+	}
+	f := v.(*gpuTraceFixer)
+	f.mu.Lock()
+	f.removed = true
+	gpuFixers.CompareAndDelete(pid, f)
+	f.mu.Unlock()
 }
 
 type linkEntry struct {
@@ -513,7 +566,7 @@ func (d *data) attach(ebpf interpreter.EbpfHandler, pid libpf.PID, path string,
 	le.refs++
 
 	startKernelNames(pid)
-	gpuFixers.Store(pid, newGpuTraceFixer(d.pcSampleHasDevice))
+	attachFixer(pid, d.pcSampleHasDevice)
 	if d.version != "" {
 		parcagpuVersions.Store(pid, d.version)
 	}
@@ -526,7 +579,7 @@ func (d *data) attach(ebpf interpreter.EbpfHandler, pid libpf.PID, path string,
 }
 
 func (i *Instance) Detach(_ interpreter.EbpfHandler, _ libpf.PID) error {
-	gpuFixers.Delete(i.pid)
+	detachFixer(i.pid)
 	parcagpuVersions.Delete(i.pid)
 	stopKernelNames(i.pid)
 	DeleteStallReasonMap(uint32(i.pid))
@@ -573,11 +626,9 @@ func isGraphLaunch(cbid int32) bool {
 // addSingleTrace handles non-graph CUDA launches. If timing already arrived it
 // returns the completed output directly (no slice, no SymbolizedCudaTrace allocated).
 // Otherwise it stores a SymbolizedCudaTrace for later matching.
+// Caller must hold f.mu.
 func (f *gpuTraceFixer) addSingleTrace(trace *libpf.Trace, meta *samples.TraceEventMeta,
 	cudaFrameIdx int, correlationID uint32, cbid int32) (CudaTraceOutput, bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
 	// Update max, detecting wrap-around (new ID much smaller than max means wrap)
 	if correlationID > f.maxCorrelationId || f.maxCorrelationId-correlationID > 1<<31 {
 		f.maxCorrelationId = correlationID
@@ -638,11 +689,9 @@ func (f *gpuTraceFixer) addSingleTrace(trace *libpf.Trace, meta *samples.TraceEv
 // addGraphTrace handles graph CUDA launches. Returns completed outputs for any
 // timing events that arrived before this trace, and always stores the trace for
 // future timing events (graphs can fire many kernels with the same correlation ID).
+// Caller must hold f.mu.
 func (f *gpuTraceFixer) addGraphTrace(trace *libpf.Trace, meta *samples.TraceEventMeta,
 	cudaFrameIdx int, correlationID uint32, cbid int32) []CudaTraceOutput {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
 	// Update max, detecting wrap-around (new ID much smaller than max means wrap)
 	if correlationID > f.maxCorrelationId || f.maxCorrelationId-correlationID > 1<<31 {
 		f.maxCorrelationId = correlationID
@@ -736,14 +785,7 @@ func LookupTraceForPCSample(pid libpf.PID, correlationID uint32) *SymbolizedCuda
 // StorePendingPCSample buffers a PC sample whose correlation trace hasn't
 // arrived yet. It will be emitted when the trace shows up in addSingleTrace.
 func StorePendingPCSample(pid libpf.PID, ev CuptiPCSampleEvent, rep reporter.TraceReporter) {
-	value, ok := gpuFixers.Load(pid)
-	if !ok {
-		// No fixer for this PID — emit without correlation.
-		go emitPCSample(&ev, rep, nil)
-		return
-	}
-	f := value.(*gpuTraceFixer)
-	f.mu.Lock()
+	f := lockFixer(pid)
 	defer f.mu.Unlock()
 	f.pendingPCSamples[ev.CorrelationID] = append(
 		f.pendingPCSamples[ev.CorrelationID],
@@ -776,7 +818,7 @@ func emitPCSample(ev *CuptiPCSampleEvent, rep reporter.TraceReporter, cpuTrace *
 
 	var hasDevice bool
 	if value, ok := gpuFixers.Load(libpf.PID(ev.Pid)); ok {
-		hasDevice = value.(*gpuTraceFixer).pcSampleHasDevice
+		hasDevice = value.(*gpuTraceFixer).pcSampleHasDevice.Load()
 	}
 
 	origin := &PCSampleOrigin{DeviceID: ev.DeviceID, HasDevice: hasDevice}
@@ -872,13 +914,33 @@ func logWait(kind, outcome string, waitNs int64, corrID uint32, pid uint32, extr
 	log.Info(sb.String())
 }
 
-// maybeClear clears the maps if they get too big and returns stats.
-// Uses threshold-based clearing controlled by clearTriggerThreshold +
-// retentionWindow defined above.
-func (f *gpuTraceFixer) maybeClear() fixerStats {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.clearAt(time.Now().UnixNano())
+// empty reports whether f holds nothing. Caller must hold f.mu.
+func (f *gpuTraceFixer) empty() bool {
+	return len(f.timesAwaitingTraces) == 0 && len(f.tracesAwaitingTimes) == 0 &&
+		len(f.pcTraces) == 0 && len(f.pendingPCSamples) == 0
+}
+
+// sweepFixers runs clearAt on every fixer, removes fixers that were never
+// attached and hold nothing more, and returns the summed stats.
+func sweepFixers(nowNs int64) fixerStats {
+	var total fixerStats
+	gpuFixers.Range(func(key, value any) bool {
+		f := value.(*gpuTraceFixer)
+		f.mu.Lock()
+		stats := f.clearAt(nowNs)
+		if !f.attached && f.empty() {
+			f.removed = true
+			gpuFixers.CompareAndDelete(key, f)
+		}
+		f.mu.Unlock()
+		total.timesLen += stats.timesLen
+		total.tracesLen += stats.tracesLen
+		total.timesCleared += stats.timesCleared
+		total.tracesCleared += stats.tracesCleared
+		total.pendingSamplesEvicted += stats.pendingSamplesEvicted
+		return true
+	})
+	return total
 }
 
 // clearAt evicts entries stored before nowNs-maxEntryAge, and, past the
@@ -1062,13 +1124,8 @@ func InterceptTrace(trace *libpf.Trace, meta *samples.TraceEventMeta) []CudaTrac
 	// kernel duration instead.
 	meta.ContextValues = nil
 
-	pid := meta.PID
-	value, ok := gpuFixers.Load(pid)
-	if !ok {
-		log.Warnf("no GPU fixer found for PID %d in InterceptTrace", pid)
-		return nil
-	}
-	fixer := value.(*gpuTraceFixer)
+	fixer := lockFixer(meta.PID)
+	defer fixer.mu.Unlock()
 
 	if isGraphLaunch(cbid) {
 		return fixer.addGraphTrace(trace, meta, cudaFrameIdx, correlationID, cbid)
@@ -1079,55 +1136,21 @@ func InterceptTrace(trace *libpf.Trace, meta *samples.TraceEventMeta) []CudaTrac
 	return nil
 }
 
-// addTimeSingle is a static function that delegates to the appropriate fixer for the PID.
-func addTimeSingle(ev *CuptiKernelEvent) (CudaTraceOutput, bool) {
-	pid := libpf.PID(ev.Pid)
-	value, ok := gpuFixers.Load(pid)
-	if !ok {
-		log.Warnf("no GPU fixer found for PID %d in AddTime", pid)
-		return CudaTraceOutput{}, false
-	}
-	fixer := value.(*gpuTraceFixer)
-	fixer.mu.Lock()
-	defer fixer.mu.Unlock()
-	return fixer.addTime(ev)
-}
-
-// AddTimes processes a batch of timing events in a single pass. It skips
-// past any leading events whose PID has no live fixer, locks the fixer for
-// the first PID that does, and bulk-processes every event for that PID as
-// it goes (the common case is a batch from a single, live PID, needing only
-// one lookup and one lock/unlock for the whole batch). Events for any other
-// PID -- including ones seen before a fixer was found -- are set aside and
-// handled individually afterwards. Returns all completed traces.
+// AddTimes processes a batch of timing events, locking each PID's fixer once
+// for its run of consecutive events (a batch usually comes from a single
+// PID). Returns all completed traces.
 func AddTimes(events []CuptiKernelEvent) []CudaTraceOutput {
-	if len(events) == 0 {
-		return nil
-	}
-
 	var outputs []CudaTraceOutput
-	var pending []CuptiKernelEvent
-
 	var fixer *gpuTraceFixer
 	var pid libpf.PID
-
 	for i := range events {
 		ev := &events[i]
-
-		if fixer == nil {
-			p := libpf.PID(ev.Pid)
-			value, ok := gpuFixers.Load(p)
-			if !ok {
-				pending = append(pending, *ev)
-				continue
+		if fixer == nil || libpf.PID(ev.Pid) != pid {
+			if fixer != nil {
+				fixer.mu.Unlock()
 			}
-			pid, fixer = p, value.(*gpuTraceFixer)
-			fixer.mu.Lock()
-		}
-
-		if libpf.PID(ev.Pid) != pid {
-			pending = append(pending, *ev)
-			continue
+			pid = libpf.PID(ev.Pid)
+			fixer = lockFixer(pid)
 		}
 		if out, ok := fixer.addTime(ev); ok {
 			outputs = append(outputs, out)
@@ -1136,15 +1159,6 @@ func AddTimes(events []CuptiKernelEvent) []CudaTraceOutput {
 	if fixer != nil {
 		fixer.mu.Unlock()
 	}
-
-	// Handle events left over from before a fixer was found, or belonging
-	// to other PIDs -- rare, so a per-event lookup is fine here.
-	for i := range pending {
-		if out, ok := addTimeSingle(&pending[i]); ok {
-			outputs = append(outputs, out)
-		}
-	}
-
 	return outputs
 }
 
@@ -1153,29 +1167,16 @@ func AddTimes(events []CuptiKernelEvent) []CudaTraceOutput {
 func MaybeClearAll() []metrics.Metric {
 	sweepUnloadedCubins(time.Now())
 
-	var totalTimes, totalTraces, totalTimesCleared, totalTracesCleared int
-	var totalPendingEvicted int
-
-	gpuFixers.Range(func(key, value any) bool {
-		fixer := value.(*gpuTraceFixer)
-		stats := fixer.maybeClear()
-		totalTimes += stats.timesLen
-		totalTraces += stats.tracesLen
-		totalTimesCleared += stats.timesCleared
-		totalTracesCleared += stats.tracesCleared
-		totalPendingEvicted += stats.pendingSamplesEvicted
-
-		return true
-	})
+	stats := sweepFixers(time.Now().UnixNano())
 
 	out := []metrics.Metric{
-		{ID: metrics.IDCudaTimesAwaitingTraces, Value: metrics.MetricValue(totalTimes)},
-		{ID: metrics.IDCudaTracesAwaitingTimes, Value: metrics.MetricValue(totalTraces)},
+		{ID: metrics.IDCudaTimesAwaitingTraces, Value: metrics.MetricValue(stats.timesLen)},
+		{ID: metrics.IDCudaTracesAwaitingTimes, Value: metrics.MetricValue(stats.tracesLen)},
 	}
-	if totalTimesCleared > 0 || totalTracesCleared > 0 {
+	if stats.timesCleared > 0 || stats.tracesCleared > 0 {
 		out = append(out,
-			metrics.Metric{ID: metrics.IDCudaTimesCleared, Value: metrics.MetricValue(totalTimesCleared)},
-			metrics.Metric{ID: metrics.IDCudaTracesCleared, Value: metrics.MetricValue(totalTracesCleared)},
+			metrics.Metric{ID: metrics.IDCudaTimesCleared, Value: metrics.MetricValue(stats.timesCleared)},
+			metrics.Metric{ID: metrics.IDCudaTracesCleared, Value: metrics.MetricValue(stats.tracesCleared)},
 		)
 	}
 	if n := kernelNameReadErrors.Swap(0); n > 0 {
@@ -1183,9 +1184,9 @@ func MaybeClearAll() []metrics.Metric {
 			metrics.Metric{ID: metrics.IDCudaKernelNameReadErrors, Value: metrics.MetricValue(n)},
 		)
 	}
-	if totalPendingEvicted > 0 {
+	if stats.pendingSamplesEvicted > 0 {
 		out = append(out,
-			metrics.Metric{ID: metrics.IDCudaPendingPCSamplesEvicted, Value: metrics.MetricValue(totalPendingEvicted)},
+			metrics.Metric{ID: metrics.IDCudaPendingPCSamplesEvicted, Value: metrics.MetricValue(stats.pendingSamplesEvicted)},
 		)
 	}
 	return out

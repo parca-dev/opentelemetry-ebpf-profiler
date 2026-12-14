@@ -5,16 +5,15 @@ package gpu
 
 import "go.opentelemetry.io/ebpf-profiler/libpf"
 
-// RegisterTestFixer creates and registers a gpuTraceFixer for the given PID,
-// skipping the BPF probe attachment that the real Attach path performs.
-// For use in tests only.
+// RegisterTestFixer does what Attach does to the PID's gpuTraceFixer,
+// skipping the BPF probe attachment. For use in tests only.
 func RegisterTestFixer(pid libpf.PID) {
-	gpuFixers.Store(pid, newGpuTraceFixer(false))
+	attachFixer(pid, false)
 }
 
-// UnregisterTestFixer removes the fixer for the given PID.
+// UnregisterTestFixer does what Detach does to the PID's gpuTraceFixer.
 func UnregisterTestFixer(pid libpf.PID) {
-	gpuFixers.Delete(pid)
+	detachFixer(pid)
 }
 
 var testNamePtr uint64 = 0x1000

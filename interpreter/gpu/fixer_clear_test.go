@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
+	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 )
 
@@ -17,7 +18,7 @@ import (
 // and that recent entries stay even when they're outside retentionWindow
 // (that limit only applies past the threshold).
 func TestClearAtEvictsByAge(t *testing.T) {
-	f := newGpuTraceFixer(false)
+	f := newGpuTraceFixer()
 	now := time.Now().UnixNano()
 	old := now - (maxEntryAge + time.Second).Nanoseconds()
 	const oldID, newID = 1, 2
@@ -54,4 +55,35 @@ func keysOf[V any](m map[uint32]V) map[uint32]bool {
 		out[k] = true
 	}
 	return out
+}
+
+// TestSweepRemovesUnattachedFixers checks that a fixer created by events
+// for a PID that never gets attached is removed once its entries age out,
+// while an attached fixer stays until Detach.
+func TestSweepRemovesUnattachedFixers(t *testing.T) {
+	const unattached, attached = 530, 531
+	t.Cleanup(func() { detachFixer(unattached); detachFixer(attached) })
+	attachFixer(attached, false)
+
+	f := lockFixer(unattached)
+	now := time.Now().UnixNano()
+	f.timesAwaitingTraces[1] = []CuptiKernelEvent{{Pid: unattached, Id: 1}}
+	f.timesStoredAtNs[1] = now
+	f.mu.Unlock()
+
+	sweepFixers(now)
+	_, ok := gpuFixers.Load(libpf.PID(unattached))
+	assert.True(t, ok, "fixer with recent entries must stay")
+
+	sweepFixers(now + (maxEntryAge + time.Second).Nanoseconds())
+	_, ok = gpuFixers.Load(libpf.PID(unattached))
+	assert.False(t, ok, "unattached fixer must go once its entries aged out")
+	_, ok = gpuFixers.Load(libpf.PID(attached))
+	assert.True(t, ok, "attached fixer must stay until Detach")
+
+	// The next event for the PID gets a new fixer, not the removed one.
+	g := lockFixer(unattached)
+	g.mu.Unlock()
+	assert.NotSame(t, f, g)
+	assert.False(t, g.removed)
 }

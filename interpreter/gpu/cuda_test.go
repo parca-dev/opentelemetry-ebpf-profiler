@@ -176,16 +176,15 @@ func TestAddTraceAndTimes(t *testing.T) {
 }
 
 // TestAddTimesMultiPIDBatch verifies that a single AddTimes batch mixing
-// events from several PIDs -- including a PID with no live fixer (e.g. its
-// process already exited and was cleaned up) -- still fast-forwards to the
-// first PID it finds a fixer for, bulk-processes that PID's events, and
-// correctly falls back to per-event handling for everything else, without
-// dropping events that belong to other still-live PIDs.
+// events from several PIDs -- including a PID that isn't attached (e.g. its
+// process already exited and was cleaned up) -- matches each event against
+// its own PID's fixer, without dropping or cross-matching events that belong
+// to other PIDs.
 func TestAddTimesMultiPIDBatch(t *testing.T) {
 	const (
 		pidA     = libpf.PID(510) // has a live fixer, appears first in the batch
 		pidB     = libpf.PID(511) // has a live fixer, but not the one AddTimes locks first
-		pidC     = libpf.PID(512) // no fixer registered -- simulates an exited process
+		pidC     = libpf.PID(512) // not attached -- simulates an exited process
 		corrIDA  = uint32(10)
 		corrIDB  = uint32(20)
 		corrIDC1 = uint32(98)
@@ -197,6 +196,7 @@ func TestAddTimesMultiPIDBatch(t *testing.T) {
 	gpu.RegisterTestFixer(pidB)
 	t.Cleanup(func() { gpu.UnregisterTestFixer(pidB) })
 	// pidC is intentionally left unregistered.
+	t.Cleanup(func() { gpu.UnregisterTestFixer(pidC) })
 
 	// Traces for A and B arrive first and are stored pending timing info.
 	traceA := makeSymbolizedTrace(0, 1, corrIDA, 1)
@@ -208,11 +208,9 @@ func TestAddTimesMultiPIDBatch(t *testing.T) {
 		return gpu.FakeKernelNamePtr(pid, name)
 	}
 
-	// Order matters: pidC events lead the batch (no fixer yet, so AddTimes
-	// must fast-forward past them), then pidA is the first PID AddTimes
-	// finds a fixer for and locks, then pidB and a second pidC event arrive
-	// while pidA's fixer is still locked, so they must be deferred rather
-	// than dropped or merged into pidA's bulk pass.
+	// Order matters: the PID changes between every pair of events, so
+	// AddTimes must switch fixers each time rather than merge events into
+	// the previous PID's fixer.
 	events := []gpu.CuptiKernelEvent{
 		{Pid: uint32(pidC), Id: corrIDC1, NamePtr: kernelName(pidC, "orphanKernel1")},
 		{Pid: uint32(pidA), Id: corrIDA, Start: 1000, End: 1500, NamePtr: kernelName(pidA, "kernelA")},
@@ -221,7 +219,7 @@ func TestAddTimesMultiPIDBatch(t *testing.T) {
 	}
 
 	outputs := gpu.AddTimes(events)
-	require.Len(t, outputs, 2, "only pidA and pidB events should produce output; pidC has no fixer")
+	require.Len(t, outputs, 2, "only pidA and pidB events should produce output; pidC has no traces")
 
 	byPID := make(map[libpf.PID]gpu.CudaTraceOutput, 2)
 	for _, out := range outputs {
@@ -354,4 +352,34 @@ func TestCUDAFrameIdxNonZero(t *testing.T) {
 		assert.Equal(t, libpf.NativeFrame, f.Type,
 			"frame %d should remain native", idx)
 	}
+}
+
+// TestEventsBeforeAttach checks that a process's CUDA events are kept when
+// they arrive before Attach. The probes are attached once per library file,
+// so they fire for every process mapping it, including processes whose
+// Attach is still queued behind other processes' syncs.
+func TestEventsBeforeAttach(t *testing.T) {
+	const pid = libpf.PID(520)
+	t.Cleanup(func() { gpu.UnregisterTestFixer(pid) })
+	kernelName := gpu.FakeKernelNamePtr(pid, "earlyKernel")
+
+	// Trace, then timing, both before Attach.
+	assert.Empty(t, gpu.InterceptTrace(makeSymbolizedTrace(0, 1, 300, 1),
+		&samples.TraceEventMeta{PID: pid}))
+	outputs := gpu.AddTimes([]gpu.CuptiKernelEvent{{
+		Pid: uint32(pid), Id: 300, Start: 1000, End: 1700, NamePtr: kernelName,
+	}})
+	require.Len(t, outputs, 1, "trace and timing before Attach should match")
+	assert.Equal(t, uint64(700), outputs[0].Meta.ContextValues[0])
+	assert.Equal(t, "earlyKernel", outputs[0].Trace.Frames[0].Value().FunctionName.String())
+
+	// Timing before Attach, trace after it: Attach must keep the timing.
+	assert.Empty(t, gpu.AddTimes([]gpu.CuptiKernelEvent{{
+		Pid: uint32(pid), Id: 301, Start: 2000, End: 2400, NamePtr: kernelName,
+	}}))
+	gpu.RegisterTestFixer(pid)
+	finished := gpu.InterceptTrace(makeSymbolizedTrace(0, 1, 301, 1),
+		&samples.TraceEventMeta{PID: pid})
+	require.Len(t, finished, 1, "timing from before Attach should survive it")
+	assert.Equal(t, uint64(400), finished[0].Meta.ContextValues[0])
 }
