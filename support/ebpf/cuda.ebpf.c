@@ -9,15 +9,26 @@
 // disabled, which makes prepare_trace drop these traces.
 BPF_RODATA_VAR(u16, origin_id_cuda, 0)
 
+// cuda_current_pid returns the PID of the current process as the profiler
+// tracks it: translated into the target PID namespace when PID namespace
+// translation is on. It returns 0 if the process is outside that namespace,
+// and callers then drop the event.
+static EBPF_INLINE u32 cuda_current_pid(void)
+{
+  u32 pid, tid;
+  if (!get_pid_tgid(&pid, &tid)) {
+    return 0;
+  }
+  return pid;
+}
+
 // cuda_correlation reads the correlation ID from the USDT probe and records a trace.
 SEC("usdt/parcagpu/cuda_correlation")
 int BPF_USDT(cuda_correlation, u32 correlation_id, s32 cbid)
 {
-  u64 pid_tgid = bpf_get_current_pid_tgid();
-  u32 pid      = pid_tgid >> 32;
-  u32 tid      = pid_tgid & 0xFFFFFFFF;
-
-  if (pid == 0 || tid == 0) {
+  u32 pid, tid;
+  u64 group_leader;
+  if (!get_pid_tgid_leader(&pid, &tid, &group_leader) || pid == 0 || tid == 0) {
     return 0;
   }
 
@@ -27,7 +38,7 @@ int BPF_USDT(cuda_correlation, u32 correlation_id, s32 cbid)
   // Cast cbid to s32 first to get sign extension, then to u64
   u64 cuda_id = correlation_id + ((u64)cbid << 32);
 
-  PerCPURecord *record __free(record) = prepare_trace(origin_id_cuda, pid, tid, 0, ts);
+  PerCPURecord *record __free(record) = prepare_trace(origin_id_cuda, pid, tid, group_leader, ts);
   if (!record) {
     return 0;
   }
@@ -63,18 +74,16 @@ BPF_RODATA_VAR(u16, origin_id_cuda_blocking, 0)
 SEC("usdt/parcagpu/cuda_blocking_call")
 int BPF_USDT(cuda_blocking_call, u64 start_ns, u64 end_ns, s32 cbid, u32 device_id, u64 weight_ns)
 {
-  u64 pid_tgid = bpf_get_current_pid_tgid();
-  u32 pid      = pid_tgid >> 32;
-  u32 tid      = pid_tgid & 0xFFFFFFFF;
-
-  if (pid == 0 || tid == 0) {
+  u32 pid, tid;
+  u64 group_leader;
+  if (!get_pid_tgid_leader(&pid, &tid, &group_leader) || pid == 0 || tid == 0) {
     return 0;
   }
 
   DEBUG_PRINT("cuda_blocking_call: cbid=%d weight_ns=%lu", cbid, weight_ns);
 
   PerCPURecord *record __free(record) =
-    prepare_trace(origin_id_cuda_blocking, pid, tid, 0, bpf_ktime_get_ns());
+    prepare_trace(origin_id_cuda_blocking, pid, tid, group_leader, bpf_ktime_get_ns());
   if (!record) {
     return 0;
   }
@@ -432,8 +441,10 @@ int BPF_USDT(
   u64 graph_node_id,
   u64 name_ptr)
 {
-  u64 pid_tgid = bpf_get_current_pid_tgid();
-  u32 pid      = pid_tgid >> 32;
+  u32 pid = cuda_current_pid();
+  if (pid == 0) {
+    return 0;
+  }
 
   struct kernel_event *evt = bpf_ringbuf_reserve(&cupti_events, sizeof(*evt), 0);
   if (!evt) {
@@ -468,8 +479,10 @@ int BPF_USDT(
 static EBPF_INLINE int
 process_activity_chunk(struct pt_regs *ctx, u64 ptrs_base, u32 num_activities, u32 start_offset)
 {
-  u64 pid_tgid = bpf_get_current_pid_tgid();
-  u32 pid      = pid_tgid >> 32;
+  u32 pid = cuda_current_pid();
+  if (pid == 0) {
+    return 0;
+  }
 
   u32 zero                     = 0;
   struct cuda_scratch *scratch = bpf_map_lookup_elem(&cuda_scratch_heap, &zero);
@@ -591,8 +604,10 @@ int cuda_activity_batch_tail(struct pt_regs *ctx)
 SEC("usdt/parcagpu/cubin_loaded")
 int BPF_USDT(cuda_cubin_loaded, u64 cubin_crc, u64 cubin_ptr, u64 cubin_size)
 {
-  u64 pid_tgid = bpf_get_current_pid_tgid();
-  u32 pid      = pid_tgid >> 32;
+  u32 pid = cuda_current_pid();
+  if (pid == 0) {
+    return 0;
+  }
 
   struct cubin_seen_key key = {
     .crc  = cubin_crc,
@@ -628,7 +643,10 @@ int BPF_USDT(cuda_cubin_loaded, u64 cubin_crc, u64 cubin_ptr, u64 cubin_size)
 SEC("usdt/parcagpu/cubin_loaded_file")
 int BPF_USDT(cuda_cubin_loaded_file, u64 cubin_crc, u64 cubin_ptr, u64 cubin_size, u64 path)
 {
-  u32 pid                   = bpf_get_current_pid_tgid() >> 32;
+  u32 pid = cuda_current_pid();
+  if (pid == 0) {
+    return 0;
+  }
   struct cubin_seen_key key = {.crc = cubin_crc, .pid = pid, ._pad = 0};
   if (bpf_map_lookup_elem(&cubin_seen, &key)) {
     return 0;
@@ -666,7 +684,10 @@ int BPF_USDT(cuda_cubin_loaded_file, u64 cubin_crc, u64 cubin_ptr, u64 cubin_siz
 SEC("usdt/parcagpu/cubin_unloaded")
 int BPF_USDT(cuda_cubin_unloaded, u64 cubin_crc)
 {
-  u32 pid                   = bpf_get_current_pid_tgid() >> 32;
+  u32 pid = cuda_current_pid();
+  if (pid == 0) {
+    return 0;
+  }
   struct cubin_seen_key key = {.crc = cubin_crc, .pid = pid, ._pad = 0};
   bpf_map_delete_elem(&cubin_seen, &key);
 
@@ -692,7 +713,10 @@ int BPF_USDT(cuda_cubin_unloaded, u64 cubin_crc)
 SEC("usdt/parcagpu/device_info")
 int BPF_USDT(cuda_device_info, u32 device_id, u64 uuid_ptr, u64 pci_ptr)
 {
-  u32 pid = bpf_get_current_pid_tgid() >> 32;
+  u32 pid = cuda_current_pid();
+  if (pid == 0) {
+    return 0;
+  }
 
   struct device_info_event *evt = bpf_ringbuf_reserve(&cupti_events, sizeof(*evt), 0);
   if (!evt) {
@@ -727,8 +751,10 @@ int BPF_USDT(cuda_device_info, u32 device_id, u64 uuid_ptr, u64 pci_ptr)
 SEC("usdt/parcagpu/gpu_config")
 int BPF_USDT(cuda_gpu_config, u32 device_id, u32 sampling_factor, u32 clock_khz, u32 sm_count)
 {
-  u64 pid_tgid = bpf_get_current_pid_tgid();
-  u32 pid      = pid_tgid >> 32;
+  u32 pid = cuda_current_pid();
+  if (pid == 0) {
+    return 0;
+  }
 
   struct gpu_config_seen_key key = {
     .pid       = pid,
@@ -765,8 +791,10 @@ int BPF_USDT(cuda_gpu_config, u32 device_id, u32 sampling_factor, u32 clock_khz,
 SEC("usdt/parcagpu/stall_reason_map")
 int BPF_USDT(cuda_stall_reason_map, u64 names_base, u32 count)
 {
-  u64 pid_tgid = bpf_get_current_pid_tgid();
-  u32 pid      = pid_tgid >> 32;
+  u32 pid = cuda_current_pid();
+  if (pid == 0) {
+    return 0;
+  }
 
   if (count > MAX_STALL_REASONS) {
     count = MAX_STALL_REASONS;
@@ -816,9 +844,11 @@ int BPF_USDT(cuda_stall_reason_map, u64 names_base, u32 count)
 static EBPF_INLINE int process_pc_sample_chunk(
   struct pt_regs *ctx, u64 ptrs_base, u32 count, u32 start_offset, u32 device_id)
 {
-  u64 pid_tgid = bpf_get_current_pid_tgid();
-  u32 pid      = pid_tgid >> 32;
-  u32 err      = 0;
+  u32 pid = cuda_current_pid();
+  if (pid == 0) {
+    return 0;
+  }
+  u32 err = 0;
 
   u32 end = count;
   if (end > start_offset + BPF_PC_BATCH_LIMIT) {
@@ -940,8 +970,10 @@ int cuda_pc_sample_batch_tail(struct pt_regs *ctx)
 static EBPF_INLINE int
 process_nvtx_chunk(struct pt_regs *ctx, u64 ptrs_base, u32 count, u32 start_offset)
 {
-  u64 pid_tgid = bpf_get_current_pid_tgid();
-  u32 pid      = pid_tgid >> 32;
+  u32 pid = cuda_current_pid();
+  if (pid == 0) {
+    return 0;
+  }
 
   u32 zero                     = 0;
   struct cuda_scratch *scratch = bpf_map_lookup_elem(&cuda_scratch_heap, &zero);
@@ -1037,8 +1069,10 @@ int cuda_nvtx_batch_tail(struct pt_regs *ctx)
 
 static EBPF_INLINE int process_kernel_stats_chunk(struct pt_regs *ctx)
 {
-  u64 pid_tgid = bpf_get_current_pid_tgid();
-  u32 pid      = pid_tgid >> 32;
+  u32 pid = cuda_current_pid();
+  if (pid == 0) {
+    return 0;
+  }
 
   u32 zero                     = 0;
   struct cuda_scratch *scratch = bpf_map_lookup_elem(&cuda_scratch_heap, &zero);
@@ -1178,8 +1212,10 @@ int cuda_kernel_stats_tail(struct pt_regs *ctx)
 SEC("usdt/parcagpu/nvtx_resource_name")
 int BPF_USDT(cuda_nvtx_resource_name, u32 kind, u64 id, u64 name_ptr)
 {
-  u64 pid_tgid = bpf_get_current_pid_tgid();
-  u32 pid      = pid_tgid >> 32;
+  u32 pid = cuda_current_pid();
+  if (pid == 0) {
+    return 0;
+  }
 
   struct nvtx_name_event *evt = bpf_ringbuf_reserve(&cupti_events, sizeof(*evt), 0);
   if (!evt) {
@@ -1204,8 +1240,10 @@ int BPF_USDT(cuda_nvtx_resource_name, u32 kind, u64 id, u64 name_ptr)
 SEC("usdt/parcagpu/error")
 int BPF_USDT(cuda_error, s32 code, u64 message_ptr, u64 component_ptr)
 {
-  u64 pid_tgid = bpf_get_current_pid_tgid();
-  u32 pid      = pid_tgid >> 32;
+  u32 pid = cuda_current_pid();
+  if (pid == 0) {
+    return 0;
+  }
 
   struct error_event *evt = bpf_ringbuf_reserve(&cupti_events, sizeof(*evt), 0);
   if (!evt) {
@@ -1237,8 +1275,10 @@ int BPF_USDT(cuda_error, s32 code, u64 message_ptr, u64 component_ptr)
 SEC("usdt/parcagpu/log")
 int BPF_USDT(cuda_log, u32 level, s32 code, u64 time_ns, u64 component_ptr, u64 message_ptr)
 {
-  u64 pid_tgid = bpf_get_current_pid_tgid();
-  u32 pid      = pid_tgid >> 32;
+  u32 pid = cuda_current_pid();
+  if (pid == 0) {
+    return 0;
+  }
 
   struct log_event *evt = bpf_ringbuf_reserve(&cupti_events, sizeof(*evt), 0);
   if (!evt) {
