@@ -25,8 +25,7 @@
 # Options:
 #   --no-fetch          Skip 'git fetch' (useful when you already fetched)
 #   --no-smoke          Skip the post-merge smoke test
-#   --full-smoke        Also link test binaries and run `make test` (slow;
-#                       needs the Rust symblib-capi lib built)
+#   --full-smoke        Also link test binaries and run `make test` (slow)
 #   --leave-conflicted  After the clean prefix is merged, attempt the next
 #                       blocking commit and leave any unresolved conflicts
 #                       in the working tree for manual resolution. Auto-
@@ -63,9 +62,8 @@ SMOKE_CMDS=(
     "CGO_ENABLED=1 go vet -composites=false -unreachable=false -unsafeptr=false ./..."
     # types.go must match what upstream's generator produces from types_def.go.
     "(cd support && ./generate.sh); rc=\$?; rm -rf support/_obj support/types_gen.go; exit \$rc"
-    # Unit tests (~1 min). Everything links without the Rust symblib-capi lib
-    # except its own Go wrapper, so skip that one. Needs `make test-deps` once.
-    "CGO_ENABLED=1 go test \$(go list ./... | grep -v /rust-crates/symblib-capi/)"
+    # Unit tests (~1 min). Needs `make test-deps` once.
+    "CGO_ENABLED=1 go test ./..."
 )
 FULL_SMOKE_CMDS=(
     "go test -run ^$ ./..."
@@ -174,6 +172,17 @@ reset_merge_state() {
     rm -f "$GIT_DIR/index.lock"
     git merge --abort 2>/dev/null || git reset --merge 2>/dev/null || true
     rm -f "$GIT_DIR/index.lock"
+    if [[ -f "$GIT_DIR/MERGE_HEAD" ]] \
+       || ! git diff --quiet HEAD 2>/dev/null \
+       || ! git diff --cached --quiet HEAD 2>/dev/null; then
+        git reset --hard HEAD >/dev/null 2>&1 || true
+        rm -f "$GIT_DIR/index.lock"
+    fi
+    if [[ -f "$GIT_DIR/MERGE_HEAD" ]] \
+       || ! git diff --quiet HEAD 2>/dev/null \
+       || ! git diff --cached --quiet HEAD 2>/dev/null; then
+        die "reset_merge_state: failed to restore clean working tree at HEAD"
+    fi
 }
 
 # Non-destructive merge probe: attempt the merge, check whether it's

@@ -22,7 +22,7 @@ BPF_RODATA_VAR(bool, ruby_skip_native_resume, false)
 // The number of Ruby frames to unwind per frame-unwinding eBPF program. If
 // we start running out of instructions in the walk_ruby_stack program, one
 // option is to adjust this number downwards.
-// NOTE: the maximum size stack is FRAMES_PER_WALK_RUBY_STACK * calls to tail_call().
+// NOTE: the maximum size stack is FRAMES_PER_WALK_RUBY_STACK * calls to record_tail_call().
 #define FRAMES_PER_WALK_RUBY_STACK 32
 // When resolving a CME, we need to traverse environment pointers until we
 // find IMEMO_MENT. Since we can't do a while loop, we have to bound this
@@ -522,9 +522,10 @@ save_state:
 }
 
 // unwind_ruby is the tail call destination for PROG_UNWIND_RUBY.
+SEC("multi/unwind_ruby")
 static EBPF_INLINE int unwind_ruby(struct pt_regs *ctx)
 {
-  PerCPURecord *record = get_per_cpu_record();
+  PerCPURecord *record __free(record) = record_get();
   if (!record)
     return -1;
 
@@ -604,6 +605,5 @@ static EBPF_INLINE int unwind_ruby(struct pt_regs *ctx)
   error = walk_ruby_stack(record, rubyinfo, current_ctx_addr, &unwinder);
 exit:
   record->state.unwind_error = error;
-  return tail_call(ctx, record, unwinder);
+  return record_tail_call(record, ctx, unwinder);
 }
-MULTI_USE_FUNC(unwind_ruby)

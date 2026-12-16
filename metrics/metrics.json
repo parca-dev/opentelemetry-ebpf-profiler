@@ -993,6 +993,7 @@
     "id": 133
   },
   {
+    "obsolete": true,
     "description": "Current size of the stack delta pages hash map",
     "type": "gauge",
     "name": "HashmapNumStackDeltaPages",
@@ -1452,6 +1453,7 @@
     "id": 197
   },
   {
+    "obsolete": true,
     "description": "Number of times updating an element in stackDeltaPageToInfo failed",
     "type": "counter",
     "name": "StackDeltaPageToInfoUpdate",
@@ -1459,6 +1461,7 @@
     "id": 198
   },
   {
+    "obsolete": true,
     "description": "Number of times deleting an element from stackDeltaPageToInfo failed",
     "type": "counter",
     "name": "StackDeltaPageToInfoDelete",
@@ -1849,6 +1852,7 @@
     "id": 251
   },
   {
+    "obsolete": true,
     "description": "Number of times batch updating elements in stackDeltaPageToInfo failed",
     "type": "counter",
     "name": "StackDeltaPageToInfoBatchUpdate",
@@ -2286,32 +2290,68 @@
     "id": 312
   },
   {
+    "description": "Number of times updating an element in usdt_specs failed",
+    "type": "counter",
+    "name": "USDTSpecsUpdate",
+    "field": "agent.errors.usdt_specs_update",
+    "id": 313
+  },
+  {
+    "description": "Number of times updating an element in exeIDToStackDeltaMeta failed",
+    "type": "counter",
+    "name": "ExeIDToStackDeltaMetaUpdate",
+    "field": "agent.errors.exe_id_to_stackdelta_meta_update",
+    "id": 314
+  },
+  {
+    "description": "Number of times deleting an element from exeIDToStackDeltaMeta failed",
+    "type": "counter",
+    "name": "ExeIDToStackDeltaMetaDelete",
+    "field": "agent.errors.exe_id_to_stackdelta_meta_delete",
+    "id": 315
+  },
+  {
+    "description": "Memory of the per-executable stack delta inner arrays (2^bucket elements x sizeof(StackDeltaPair), summed over loaded executables). Array maps are fully allocated on creation; kernel object overhead is not included",
+    "type": "gauge",
+    "name": "StackDeltaInnerBytes",
+    "field": "agent.stack_delta_inner_bytes",
+    "unit": "By",
+    "id": 316
+  },
+  {
+    "description": "Number of probe events dropped because the per-CPU record was already in use by an in-flight unwind of another probe on the same CPU",
+    "type": "counter",
+    "name": "NestedEventDrop",
+    "field": "bpf.nested_event_drop",
+    "id": 317
+  },
+  {
     "description": "Number of successes adding native custom labels",
     "type": "counter",
     "name": "UnwindNativeCustomLabelsAddSuccesses",
     "field": "bpf.native_custom_labels.add.successes",
-    "id": 313
+    "id": 318
   },
   {
     "description": "Number of attempts to read Node.js custom labels",
     "type": "counter",
     "name": "UnwindNodeCustomLabelsAttempts",
     "field": "bpf.node_custom_labels.attempts",
-    "id": 314
+    "id": 319
   },
   {
     "description": "Number of successful reads of Node.js custom labels",
     "type": "counter",
     "name": "UnwindNodeCustomLabelsSuccesses",
     "field": "bpf.node_custom_labels.successes",
-    "id": 315
+    "id": 320
   },
   {
     "description": "Number of failed attempts to read Node.js custom labels",
     "type": "counter",
     "name": "UnwindNodeCustomLabelsFailures",
     "field": "bpf.node_custom_labels.failures",
-    "id": 316
+    "id": 321
   },
   {
     "obsolete": true,
@@ -2319,111 +2359,111 @@
     "type": "counter",
     "name": "DlopenUprobeHits",
     "field": "bpf.dlopen.uprobe_hits",
-    "id": 317
+    "id": 322
   },
   {
     "description": "Number of GPU timing events waiting for matching traces",
     "type": "gauge",
     "name": "CudaTimesAwaitingTraces",
     "field": "cuda.times_awaiting_traces",
-    "id": 318
+    "id": 323
   },
   {
     "description": "Number of GPU traces waiting for matching timing events",
     "type": "gauge",
     "name": "CudaTracesAwaitingTimes",
     "field": "cuda.traces_awaiting_times",
-    "id": 319
+    "id": 324
   },
   {
     "description": "Number of GPU timing entries cleared due to threshold",
     "type": "counter",
     "name": "CudaTimesCleared",
     "field": "cuda.times_cleared",
-    "id": 320
+    "id": 325
   },
   {
     "description": "Number of GPU trace entries cleared due to threshold",
     "type": "counter",
     "name": "CudaTracesCleared",
     "field": "cuda.traces_cleared",
-    "id": 321
+    "id": 326
   },
   {
     "description": "Number of failures to read LuaJIT context pointer",
     "type": "counter",
     "name": "UnwindLuaJITErrNoContext",
     "field": "bpf.luajit.errors.no_context",
-    "id": 322
+    "id": 327
   },
   {
     "description": "Number of failures in context pointer validity check",
     "type": "counter",
     "name": "UnwindLuaJITErrLMismatch",
     "field": "bpf.luajit.errors.l_mismatch",
-    "id": 323
+    "id": 328
   },
   {
     "description": "Number of pending PC sample events dropped at retention-window eviction (correlation trace never arrived)",
     "type": "counter",
     "name": "CudaPendingPCSamplesEvicted",
     "field": "cuda.pending_pc_samples_evicted",
-    "id": 324
+    "id": 329
   },
   {
     "description": "Number of failures to get TSD base for native custom labels",
     "type": "counter",
     "name": "UnwindNativeCustomLabelsErrReadTsdBase",
     "field": "bpf.native_custom_labels.errors.read_tsd_base",
-    "id": 325
+    "id": 330
   },
   {
     "description": "Number of failures to read native custom labels thread-local object",
     "type": "counter",
     "name": "UnwindNativeCustomLabelsErrReadData",
     "field": "bpf.native_custom_labels.errors.read_data",
-    "id": 326
+    "id": 331
   },
   {
     "description": "Number of failures to read native custom labels key buffer",
     "type": "counter",
     "name": "UnwindNativeCustomLabelsErrReadKey",
     "field": "bpf.native_custom_labels.errors.read_key",
-    "id": 327
+    "id": 332
   },
   {
     "description": "Number of failures to read native custom labels value buffer",
     "type": "counter",
     "name": "UnwindNativeCustomLabelsErrReadValue",
     "field": "bpf.native_custom_labels.errors.read_value",
-    "id": 328
+    "id": 333
   },
   {
     "description": "Number of successful reads of native custom labels",
     "type": "counter",
     "name": "UnwindNativeCustomLabelsReadSuccesses",
     "field": "bpf.native_custom_labels.read.successes",
-    "id": 329
+    "id": 334
   },
   {
     "description": "Total number of failures to add native custom labels",
     "type": "counter",
     "name": "UnwindNativeCustomLabelsAddErrors",
     "field": "bpf.native_custom_labels.add.errors",
-    "id": 330
+    "id": 335
   },
   {
     "description": "Number of cupti_events ringbuf reserve failures (GPU events dropped)",
     "type": "counter",
     "name": "CUPTIEventsRingbufFull",
     "field": "cuda.errors.ringbuf_full",
-    "id": 331
+    "id": 336
   },
   {
     "description": "Number of failed reads of a CUDA kernel name from process memory (name reported empty)",
     "type": "counter",
     "name": "CudaKernelNameReadErrors",
     "field": "cuda.errors.kernel_name_read",
-    "id": 332
+    "id": 337
   }
 ]

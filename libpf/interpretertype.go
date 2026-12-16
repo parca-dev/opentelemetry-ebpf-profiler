@@ -37,8 +37,8 @@ const (
 	Go InterpreterType = support.FrameMarkerGo
 	// BEAM identifies the BEAM interpreter.
 	BEAM InterpreterType = support.FrameMarkerBEAM
-	// CUDA interpreter type for CUDA kernels.
-	CUDA InterpreterType = support.FrameMarkerCUDAKernel
+	// CUDA identifies CUDA code.
+	CUDA InterpreterType = support.FrameMarkerCUDA
 	// CUDAPC interpreter type for CUDA PC-sample frames.
 	CUDAPC InterpreterType = support.FrameMarkerCUDAPC
 )

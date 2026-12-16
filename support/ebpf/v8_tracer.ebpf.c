@@ -381,9 +381,10 @@ frame_done:;
 // unwind_v8 is the entry point for tracing when invoked from the native tracer
 // or interpreter dispatcher. It does not reset the trace object and will append the
 // V8 stack frames to the trace object for the current CPU.
+SEC("multi/unwind_v8")
 static EBPF_INLINE int unwind_v8(struct pt_regs *ctx)
 {
-  PerCPURecord *record = get_per_cpu_record();
+  PerCPURecord *record __free(record) = record_get();
   if (!record) {
     return -1;
   }
@@ -437,6 +438,5 @@ static EBPF_INLINE int unwind_v8(struct pt_regs *ctx)
 
 exit:
   record->state.unwind_error = error;
-  return tail_call(ctx, record, unwinder);
+  return record_tail_call(record, ctx, unwinder);
 }
-MULTI_USE_FUNC(unwind_v8)

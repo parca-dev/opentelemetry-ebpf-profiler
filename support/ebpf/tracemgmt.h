@@ -7,29 +7,6 @@
 #include "frametypes.h"
 #include "types.h"
 
-#if defined(TESTING_COREDUMP)
-
-  #define MULTI_USE_FUNC(func_name)
-
-#else // TESTING_COREDUMP
-
-  // MULTI_USE_FUNC generates perf event and kprobe eBPF programs
-  // for a given function.
-  #define MULTI_USE_FUNC(func_name)                                                                \
-    SEC("perf_event/" #func_name)                                                                  \
-    static int EBPF_INLINE perf_##func_name(struct pt_regs *ctx)                                   \
-    {                                                                                              \
-      return func_name(ctx);                                                                       \
-    }                                                                                              \
-                                                                                                   \
-    SEC("kprobe/" #func_name)                                                                      \
-    static int EBPF_INLINE kprobe_##func_name(struct pt_regs *ctx)                                 \
-    {                                                                                              \
-      return func_name(ctx);                                                                       \
-    }
-
-#endif // TESTING_COREDUMP
-
 #define DEBUG_UNWIND_STATE(state)                                                                  \
   DEBUG_PRINT("pc: %lx sp: %lx fp: %lx", (state)->pc, (state)->sp, (state)->fp)
 
@@ -45,8 +22,8 @@ extern u32 task_group_leader_offset;
 // task_stack_offset is declared in native_stack_trace.ebpf.c
 extern u32 task_stack_offset;
 
-// task_start_time_offset is declared in native_stack_trace.ebpf.c
-extern u32 task_start_time_offset;
+// task_start_boottime_offset is declared in native_stack_trace.ebpf.c
+extern u32 task_start_boottime_offset;
 
 // stack_ptregs_offset is declared in native_stack_trace.ebpf.c
 extern u32 stack_ptregs_offset;
@@ -246,6 +223,8 @@ static inline EBPF_INLINE void increment_metric(u32 metricID)
 }
 
 // process_is_too_new returns true when a trace should be skipped because a process is too new.
+// ts must be a CLOCK_BOOTTIME timestamp (bpf_ktime_get_boot_ns), as it is compared against
+// task_struct::start_boottime.
 // If group_leader is non-zero, it reuses the pointer instead of reading it from current task.
 static inline EBPF_INLINE bool process_is_too_new(u64 ts, u64 group_leader)
 {
@@ -258,21 +237,21 @@ static inline EBPF_INLINE bool process_is_too_new(u64 ts, u64 group_leader)
     u64 group_leader_ptr = task + task_group_leader_offset;
     // task_struct::group_leader is a pointer to the thread-group leader task, whose PID
     // is the PID from userspace's perspective. Follow it so process age filtering uses
-    // the initial thread's start_time instead of the current thread's start_time.
+    // the initial thread's start_boottime instead of the current thread's start_boottime.
     if (bpf_probe_read_kernel(&group_leader, sizeof(group_leader), (void *)group_leader_ptr)) {
       DEBUG_PRINT("Failed to read group_leader");
       return false;
     }
   }
 
-  u64 start_time_ptr = group_leader + task_start_time_offset;
-  u64 start_time;
-  if (bpf_probe_read_kernel(&start_time, sizeof(start_time), (void *)start_time_ptr)) {
-    DEBUG_PRINT("Failed to read start_time");
+  u64 start_boottime_ptr = group_leader + task_start_boottime_offset;
+  u64 start_boottime;
+  if (bpf_probe_read_kernel(&start_boottime, sizeof(start_boottime), (void *)start_boottime_ptr)) {
+    DEBUG_PRINT("Failed to read start_boottime");
     return false;
   }
 
-  if (ts >= start_time && ts - start_time < filter_min_process_age_ns) {
+  if (ts >= start_boottime && ts - start_boottime < filter_min_process_age_ns) {
     increment_metric(metricID_SamplesSkippedProcessTooNew);
     return true;
   }
@@ -372,7 +351,7 @@ static inline EBPF_INLINE bool pid_event_ratelimit(u32 pid, int ratelimit_action
   const u8 fast_timer_flag      = 0x10;
   const u8 priority_sent_flag   = 0x20;
   u64 *token_ptr                = bpf_map_lookup_elem(&reported_pids, &pid);
-  u64 ts                        = bpf_ktime_get_ns();
+  u64 ts                        = bpf_ktime_get_boot_ns();
   u8 attempt                    = 0;
   u8 fast_timer                 = (ratelimit_action == RATELIMIT_ACTION_FAST) ? fast_timer_flag : 0;
   u8 priority_sent              = 0;
@@ -485,27 +464,53 @@ static inline EBPF_INLINE bool report_pid(void *ctx, u64 pid_tgid, int ratelimit
   return true;
 }
 
-// Return the per-cpu record.
-// As each per-cpu array only has 1 entry, we hard-code 0 as the key.
-// The return value of get_per_cpu_record() can never be NULL and return value checks only exist
-// to pass the verifier. If the implementation of get_per_cpu_record() is changed so that NULL can
-// be returned, also add an error metric.
-static inline EBPF_INLINE PerCPURecord *get_per_cpu_record(void)
+// Return the per-cpu record for the running chain. As each per-cpu
+// array only has 1 entry, we hard-code 0 as the key. The return value can
+// never be NULL; checks only exist to pass the verifier.
+//
+// Only to be used in "multi" programs, assigned to an auto-cleanup variable:
+//   PerCPURecord *record __free(record) = record_get();
+static inline EBPF_INLINE PerCPURecord *record_get(void)
 {
   int key0 = 0;
   return bpf_map_lookup_elem(&per_cpu_records, &key0);
 }
 
-// Return the per-cpu record initialized with pristine values for state variables.
-// The return value of get_pristine_per_cpu_record() can never be NULL and return value checks
-// only exist to pass the verifier. If the implementation of get_pristine_per_cpu_record() is
-// changed so that NULL can be returned, also add an error metric.
-static inline EBPF_INLINE PerCPURecord *get_pristine_per_cpu_record()
+// Release the claim taken by record_acquire(); atomic decrement, no-op in
+// the coredump build.
+static inline EBPF_INLINE void record_release(PerCPURecord *record)
 {
-  PerCPURecord *record = get_per_cpu_record();
+#ifndef TESTING_COREDUMP
+  // Decrement via atomic add: BPF xadd has no sub on kernels < 5.12.
+  __sync_fetch_and_add(&record->inUse, (u32)-1);
+#endif
+}
+
+static inline EBPF_INLINE void __free_record(PerCPURecord **owner)
+{
+  if (*owner) {
+    record_release(*owner);
+  }
+}
+
+// Claim the record for a new unwind and reset it to pristine state. Returns
+// NULL when another in-flight unwind already owns it: the caller drops the
+// event (counted by the NestedEventDrop metric).
+static inline EBPF_INLINE PerCPURecord *record_acquire()
+{
+  PerCPURecord *record = record_get();
   if (!record)
     return record;
 
+#ifndef TESTING_COREDUMP
+  // Use BPF xadd without result check. Better primitives require 5.12+ kernel.
+  __sync_fetch_and_add(&record->inUse, 1);
+  if (record->inUse != 1) {
+    __sync_fetch_and_add(&record->inUse, (u32)-1);
+    increment_metric(metricID_NestedEventDrop);
+    return NULL;
+  }
+#endif
   record->state = (UnwindState){
     .error_metric = -1,
     .unwind_error = ERR_OK,
@@ -533,8 +538,8 @@ static inline EBPF_INLINE PerCPURecord *get_pristine_per_cpu_record()
   trace->context_value_end = 0;
   trace->kernel_frame_end  = 0;
   trace->frame_data_end    = 0;
-  trace->thread_label_end  = 0;
   trace->golang_label_end  = 0;
+  trace->thread_label_end  = 0;
   trace->variable_data_end = 0;
   trace->num_frames        = 0;
   trace->pid               = 0;
@@ -649,6 +654,11 @@ static inline EBPF_INLINE bool unwinder_unwind_frame_pointer(UnwindState *state)
 static inline EBPF_INLINE void *reserve_variable_data(Trace *trace, u16 alloc_sz, u16 reserve_sz)
 {
   u16 index = trace->variable_data_end;
+  // Older verifiers need a constant bound before comparing against a variable
+  // allocation size.
+  if (index > sizeof(trace->variable_data)) {
+    return NULL;
+  }
   if (index > sizeof(trace->variable_data) - alloc_sz - reserve_sz) {
     return NULL;
   }
@@ -785,9 +795,10 @@ static inline EBPF_INLINE void push_kernel_frames(void *ctx, Trace *trace)
   }
 }
 
-// Send a trace to userspace via the `trace_events` ringbuffer.
-static inline EBPF_INLINE void send_trace(UNUSED void *ctx, Trace *trace)
+// Send the trace to userspace via the `trace_events` ringbuffer.
+static inline EBPF_INLINE void record_send(PerCPURecord *record)
 {
+  Trace *trace  = &record->trace;
   u64 send_size = __builtin_offsetof(struct Trace, variable_data) + trace->variable_data_end;
 
   // Explicitly clamp the send size to satisfy verifier.
@@ -867,16 +878,6 @@ find_vma_callback(UNUSED struct task_struct *task, struct vm_area_struct *vma, v
   return 0;
 }
 
-static inline EBPF_INLINE VMAInfo find_vma_info_for_pc(u64 pc)
-{
-  VMAInfo info = {};
-
-  struct task_struct *task = bpf_get_current_task_btf();
-  bpf_find_vma(task, pc, find_vma_callback, &info, 0);
-
-  return info;
-}
-
 // resolve_unwind_mapping decodes the current PC's mapping and prepares unwinding information.
 // The state text_section_id and text_section_offset are updated accordingly. The unwinding program
 // index that should be used is written to the given `unwinder` pointer.
@@ -943,12 +944,21 @@ refine_missing_mapping_error(UnwindState *state, bool interpreter_uses_anonymous
   }
 
   bool update_unwind_error = state->unwind_error == ERR_NATIVE_NO_PID_PAGE_MAPPING;
-  VMAInfo vma              = find_vma_info_for_pc(state->pc);
-  if (!vma.found) {
+  VMAInfo vma              = {};
+  struct task_struct *task = bpf_get_current_task_btf();
+  long ret                 = bpf_find_vma(task, state->pc, find_vma_callback, &vma, 0);
+  if (ret == -ENOENT) {
     state->error_metric = metricID_UnwindNativeErrNoVMA;
     if (update_unwind_error) {
       state->unwind_error = ERR_NATIVE_NO_VMA;
     }
+    return;
+  }
+  if (ret != 0 || !vma.found) {
+    // bpf_find_vma returned an error before lookup (e.g. EBUSY), or the callback did not run. Do
+    // not refine to ERR_NATIVE_NO_VMA so unwind_stop still requests a PID sync.
+    DEBUG_PRINT(
+      "bpf_find_vma did not reach the callback for PC 0x%lx: %ld", (unsigned long)state->pc, ret);
     return;
   }
 
@@ -1041,22 +1051,28 @@ static inline EBPF_INLINE int get_next_unwinder_after_interpreter()
   return PROG_UNWIND_NATIVE;
 }
 
-// tail_call is a wrapper around bpf_tail_call() and ensures that the number of tail calls is not
-// reached while unwinding the stack.
-static inline EBPF_INLINE int tail_call(void *ctx, PerCPURecord *record, int next)
+// Tail call to the next unwinder program on behalf of the record owner,
+// handling the tail call budget accounting.
+static inline EBPF_INLINE int record_tail_call(PerCPURecord *record, void *ctx, int next)
 {
   if (record->tailCalls >= 29) {
     // The maximum tail call count we need to support on older kernels is 32. At this point
     // there is a chance that continuing unwinding the stack would further increase the number of
     // tail calls. As a result we might lose the unwound stack as no further tail calls are left
-    // to report it to user space. To make sure we do not run into this issue we stop unwinding
-    // the stack at this point and report it to userspace.
+    // to report it to user space. To make sure we do not run into this issue we stop unwinding the
+    // stack at this point and report it to userspace.
     next                       = PROG_UNWIND_STOP;
     record->state.unwind_error = ERR_MAX_TAIL_CALLS;
     increment_metric(metricID_MaxTailCalls);
   }
   record->tailCalls += 1;
-  return bpf_tail_call(ctx, &perf_progs, next);
+
+#ifdef TESTING_COREDUMP
+  return call_unwind_program(ctx, next);
+#else
+  bpf_tail_call(ctx, &perf_progs, next);
+  return -1;
+#endif
 }
 
 #ifndef __USER32_CS
@@ -1163,7 +1179,7 @@ static inline EBPF_INLINE bool ptregs_is_usermode(struct pt_regs *regs)
 // Extract the usermode pt_regs for current task. Use context given pt_regs
 // if it is usermode regs, or resolve it via struct task_struct.
 //
-// State registers are not touched (get_pristine_per_cpu_record already reset it)
+// State registers are not touched (record_acquire already reset it)
 // if something fails. ERR_EMPTY_STACK indicates that the user-mode stack is
 // is not available (e.g. kernel worker thread).
 static inline EBPF_INLINE ErrorCode get_usermode_regs(struct pt_regs *ctx, UnwindState *state)
@@ -1204,8 +1220,8 @@ static inline EBPF_INLINE ErrorCode get_usermode_regs(struct pt_regs *ctx, Unwin
 #endif // TESTING_COREDUMP
 
 // prepare_trace resets the per-CPU record and fills in the trace header. It
-// returns NULL if the trace should be dropped. Callers may push context values
-// before handing the record to unwind_trace.
+// returns NULL if the trace should be dropped. Callers must adopt the
+// returned claim with __free(record) so it is released on every return path.
 static inline EBPF_INLINE PerCPURecord *
 prepare_trace(u16 origin, u32 pid, u32 tid, u64 group_leader, u64 trace_timestamp)
 {
@@ -1221,7 +1237,7 @@ prepare_trace(u16 origin, u32 pid, u32 tid, u64 group_leader, u64 trace_timestam
   // The trace is reused on each call to this function so we have to reset the
   // variables used to maintain state.
   DEBUG_PRINT("Resetting CPU record");
-  PerCPURecord *record = get_pristine_per_cpu_record();
+  PerCPURecord *record = record_acquire();
   if (!record) {
     return NULL;
   }
@@ -1289,7 +1305,7 @@ unwind_trace(struct pt_regs *ctx, PerCPURecord *record, bool kernel_frames)
 
 exit:
   record->state.unwind_error = error;
-  return tail_call(ctx, record, unwinder);
+  return record_tail_call(record, ctx, unwinder);
 }
 
 // collect_trace captures a trace without context values, including kernel
@@ -1297,7 +1313,8 @@ exit:
 static inline EBPF_INLINE int collect_trace(
   struct pt_regs *ctx, u16 origin, u32 pid, u32 tid, u64 group_leader, u64 trace_timestamp)
 {
-  PerCPURecord *record = prepare_trace(origin, pid, tid, group_leader, trace_timestamp);
+  PerCPURecord *record __free(record) =
+    prepare_trace(origin, pid, tid, group_leader, trace_timestamp);
   if (!record) {
     return 0;
   }

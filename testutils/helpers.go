@@ -109,23 +109,8 @@ func StartTracerWithReporter(ctx context.Context, t *testing.T,
 	log.Info("Attached sched monitor")
 
 	// Spawn monitors for the various result maps
-	ebpfTraceCh := make(chan *libpf.EbpfTrace)
-
-	err = trc.StartMapMonitors(ctx, ebpfTraceCh)
+	err = trc.StartMapMonitors(ctx)
 	require.NoError(t, err)
-
-	go func() {
-		for {
-			select {
-			case trace := <-ebpfTraceCh:
-				if trace != nil {
-					trc.HandleTrace(trace)
-				}
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
 
 	return trc
 }

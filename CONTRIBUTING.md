@@ -23,7 +23,6 @@ slack channel for discussions and questions.
 - Linux (5.10+) with eBPF enabled (the profiler currently only runs on Linux)
 - Go as specified in [go.mod](https://github.com/open-telemetry/opentelemetry-ebpf-profiler/blob/main/go.mod)
 - docker
-- Rust as specified in [Cargo.toml](https://github.com/open-telemetry/opentelemetry-ebpf-profiler/blob/main/Cargo.toml)
 
 ## Development
 
@@ -36,6 +35,9 @@ git clone https://github.com/open-telemetry/opentelemetry-ebpf-profiler
 Run `make test` to run the full test suite. If you want to run package tests
 directly with `go test`, first run `make test-deps` to generate the required
 test fixtures.
+
+To run the integration tests on CI kernels in QEMU, see
+[support/README.md](support/README.md#testing-on-ci-kernels).
 
 
 ## Pull Requests

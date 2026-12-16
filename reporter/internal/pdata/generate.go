@@ -8,6 +8,7 @@ import (
 	"maps"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -89,7 +90,7 @@ func (p *Pdata) Generate(tree samples.TraceEventsTree,
 
 		rp := profiles.ResourceProfiles().AppendEmpty()
 		setResourceAttributes(rp.Resource().Attributes(), resource, toEvents.EnvVars,
-			toEvents.ResourceAttrs)
+			toEvents.ResourceAttrs, agentName, agentVersion)
 		rp.SetSchemaUrl(semconv.SchemaURL)
 
 		sp := rp.ScopeProfiles().AppendEmpty()
@@ -212,6 +213,9 @@ func (p *Pdata) setProfile(
 		sampleType,
 		collectionStartTime, collectionEndTime)
 
+	// labelKeys avoids rebuilding the attribute key for every sample.
+	labelKeys := make(map[libpf.String]attribute.Key)
+
 	for sampleKey := range order {
 		traceInfo := events[sampleKey]
 		sample := profile.Samples().AppendEmpty()
@@ -292,7 +296,9 @@ func (p *Pdata) setProfile(
 			if !exists {
 				// Add a new Location to the dictionary
 				loc := dic.LocationTable().AppendEmpty()
-				loc.SetAddress(locInfo.address)
+				if !locInfo.frameType.IsError() {
+					loc.SetAddress(locInfo.address)
+				}
 				loc.SetMappingIndex(locInfo.mappingIndex)
 				if locInfo.hasLine {
 					line := loc.Lines().AppendEmpty()
@@ -302,6 +308,10 @@ func (p *Pdata) setProfile(
 				}
 				attrMgr.AppendOptionalString(loc.AttributeIndices(),
 					semconv.ProfileFrameTypeKey, locInfo.frameType.String())
+				if locInfo.frameType.IsError() {
+					attrMgr.AppendOptionalString(loc.AttributeIndices(),
+						semconv.ErrorTypeKey, strconv.FormatUint(locInfo.address, 10))
+				}
 			}
 			locationIndices = append(locationIndices, idx)
 		} // End per-frame processing
@@ -318,21 +328,28 @@ func (p *Pdata) setProfile(
 		}
 		sample.SetStackIndex(stackIdx)
 
+		// Labels plus the three thread context attributes.
+		sample.AttributeIndices().EnsureCapacity(len(traceInfo.Labels) + 3)
+
 		for key, value := range traceInfo.Labels {
-			// Once https://github.com/open-telemetry/semantic-conventions/issues/2561
-			// reached an agreement, use the actual OTel SemConv attribute.
-			attrMgr.AppendOptionalString(
-				sample.AttributeIndices(),
-				attribute.Key("process.context.label."+key.String()),
-				value.String())
+			attrKey, ok := labelKeys[key]
+			if !ok {
+				// Once https://github.com/open-telemetry/semantic-conventions/issues/2561
+				// reached an agreement, use the actual OTel SemConv attribute.
+				attrKey = attribute.Key("process.context.label." + key.String())
+				labelKeys[key] = attrKey
+			}
+			attrMgr.AppendOptionalString(sample.AttributeIndices(), attrKey, value.String())
 		}
 
-		attrMgr.AppendOptionalString(sample.AttributeIndices(),
-			semconv.ThreadNameKey, sampleKey.Comm.String())
-		attrMgr.AppendInt(sample.AttributeIndices(),
-			semconv.ThreadIDKey, sampleKey.TID)
-		attrMgr.AppendInt(sample.AttributeIndices(),
-			semconv.CPULogicalNumberKey, int64(sampleKey.CPU))
+		if !profileType.OmitThreadContext {
+			attrMgr.AppendOptionalString(sample.AttributeIndices(),
+				semconv.ThreadNameKey, sampleKey.Comm.String())
+			attrMgr.AppendInt(sample.AttributeIndices(),
+				semconv.ThreadIDKey, sampleKey.TID)
+			attrMgr.AppendInt(sample.AttributeIndices(),
+				semconv.CPULogicalNumberKey, int64(sampleKey.CPU))
+		}
 
 		if p.ExtraSampleAttrProd != nil {
 			extra := p.ExtraSampleAttrProd.ExtraSampleAttrs(attrMgr, sampleKey.ExtraMeta)
@@ -360,13 +377,17 @@ func setSampleValues(sample pprofile.Sample, values []int64, index, width int) {
 }
 
 func setResourceAttributes(dst pcommon.Map, resourceKey samples.ResourceKey,
-	envVars map[libpf.String]libpf.String, resourceAttrs attribute.Set) {
-	// container.id, process.pid, process.executable.{path,name}
-	dst.EnsureCapacity(resourceAttrs.Len() + len(envVars) + 4)
+	envVars map[libpf.String]libpf.String, resourceAttrs attribute.Set,
+	agentName, agentVersion string) {
+	// container.id, process.pid, process.executable.{path,name},
+	// telemetry.distro.{name,version}
+	dst.EnsureCapacity(resourceAttrs.Len() + len(envVars) + 6)
 	for iter := resourceAttrs.Iter(); iter.Next(); {
 		kv := iter.Attribute()
 		setAttributeValue(dst.PutEmpty(string(kv.Key)), kv.Value)
 	}
+	dst.PutStr(string(semconv.TelemetryDistroNameKey), agentName)
+	dst.PutStr(string(semconv.TelemetryDistroVersionKey), agentVersion)
 	if resourceKey.ContainerID != libpf.NullString {
 		dst.PutStr(string(semconv.ContainerIDKey), resourceKey.ContainerID.String())
 	}

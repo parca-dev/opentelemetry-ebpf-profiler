@@ -3,7 +3,7 @@
 // cupti_bpf.h uses u32/u64 from types.h, so it must be included after it.
 #include "cupti_bpf.h"
 #include "tracemgmt.h"
-#include "usdt_args.h"
+#include <usdt_args.h>
 
 // origin_id_cuda is set during load time. It stays 0 when CUDA profiling is
 // disabled, which makes prepare_trace drop these traces.
@@ -27,7 +27,7 @@ int BPF_USDT(cuda_correlation, u32 correlation_id, s32 cbid)
   // Cast cbid to s32 first to get sign extension, then to u64
   u64 cuda_id = correlation_id + ((u64)cbid << 32);
 
-  PerCPURecord *record = prepare_trace(origin_id_cuda, pid, tid, 0, ts);
+  PerCPURecord *record __free(record) = prepare_trace(origin_id_cuda, pid, tid, 0, ts);
   if (!record) {
     return 0;
   }
@@ -35,8 +35,7 @@ int BPF_USDT(cuda_correlation, u32 correlation_id, s32 cbid)
   push_kernel_frames(ctx, trace);
   // Create a CUDA kernel frame ahead of the user stack; Symbolize will later
   // resolve the kernel name from the ID.
-  u64 *data =
-    push_frame(&record->state, trace, FRAME_MARKER_CUDA_KERNEL, FRAME_FLAG_PID_SPECIFIC, 0, 1);
+  u64 *data = push_frame(&record->state, trace, FRAME_MARKER_CUDA, FRAME_FLAG_PID_SPECIFIC, 0, 1);
   if (!data) {
     return 0;
   }
@@ -74,7 +73,8 @@ int BPF_USDT(cuda_blocking_call, u64 start_ns, u64 end_ns, s32 cbid, u32 device_
 
   DEBUG_PRINT("cuda_blocking_call: cbid=%d weight_ns=%lu", cbid, weight_ns);
 
-  PerCPURecord *record = prepare_trace(origin_id_cuda_blocking, pid, tid, 0, bpf_ktime_get_ns());
+  PerCPURecord *record __free(record) =
+    prepare_trace(origin_id_cuda_blocking, pid, tid, 0, bpf_ktime_get_ns());
   if (!record) {
     return 0;
   }

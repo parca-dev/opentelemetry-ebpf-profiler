@@ -16,7 +16,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -65,22 +64,6 @@ type systemProcess struct {
 }
 
 var _ Process = &systemProcess{}
-
-var bufPool sync.Pool
-
-// mappingParseBufferSize defines the initial buffer size used to store lines from
-// /proc/PID/maps during parsing of mappings.
-
-const mappingParseBufferSize = 256
-
-func init() {
-	bufPool = sync.Pool{
-		New: func() any {
-			buf := make([]byte, mappingParseBufferSize)
-			return &buf
-		},
-	}
-}
 
 // New returns an object with Process interface accessing it
 func New(pid, tid libpf.PID) Process {
@@ -134,8 +117,10 @@ func (sp *systemProcess) GetProcessMeta(enrichers []MetaEnricher) Meta {
 
 // parseContainerID parses cgroup v1 and v2 container IDs
 func parseContainerID(cgroupFile io.Reader) (libpf.String, error) {
+	buf := libpf.GetBuffer(4096)
+	defer libpf.PutBuffer(buf)
+
 	scanner := bufio.NewScanner(cgroupFile)
-	buf := make([]byte, 512)
 	// Providing a predefined buffer overrides the internal buffer that Scanner uses (4096 bytes).
 	// We can do that and also set a maximum allocation size on the following call.
 	// With a maximum of 4096 characters path in the kernel, 8192 should be fine here. We don't
@@ -306,19 +291,10 @@ func trimMappingPath(path string) string {
 func iterateMappings(mapsFile io.Reader, callback func(m RawMapping) bool) (uint32, error) {
 	numParseErrors := uint32(0)
 	scanner := bufio.NewScanner(mapsFile)
-	scanBuf := bufPool.Get().(*[]byte)
-	if scanBuf == nil {
-		return 0, errors.New("failed to get memory from sync pool")
-	}
-	defer func() {
-		// Reset memory and return it for reuse.
-		for j := 0; j < len(*scanBuf); j++ {
-			(*scanBuf)[j] = 0x0
-		}
-		bufPool.Put(scanBuf)
-	}()
+	scanBuf := libpf.GetBuffer(65536)
+	defer libpf.PutBuffer(scanBuf)
 
-	scanner.Buffer(*scanBuf, 8192)
+	scanner.Buffer(scanBuf, 65536)
 	for scanner.Scan() {
 		var fields [6]string
 		var addrs [2]string
@@ -582,8 +558,26 @@ func (sp *systemProcess) getMappingFile(m *RawMapping) (*os.File, error) {
 		}
 		return f, nil
 	}
-	filename := fmt.Sprintf("%smap_files/%x-%x", sp.procBase, m.Vaddr, m.Vaddr+m.Length)
-	return os.Open(filename)
+	return os.Open(mapFilesPath(sp.procBase, m.Vaddr, m.Vaddr+m.Length))
+}
+
+// mapFilesPath returns the path of the map_files entry for [start, end). It is
+// on the hot path of process synchronization, so avoid fmt.Sprintf.
+func mapFilesPath(procBase string, start, end uint64) string {
+	const mapFiles = "map_files/"
+	// Hex digits needed for math.MaxUint64.
+	const maxHexLen = 16
+
+	var sb strings.Builder
+	sb.Grow(len(procBase) + len(mapFiles) + maxHexLen + len("-") + maxHexLen)
+	sb.WriteString(procBase)
+	sb.WriteString(mapFiles)
+
+	var hex [maxHexLen]byte
+	sb.Write(strconv.AppendUint(hex[:0], start, 16))
+	sb.WriteByte('-')
+	sb.Write(strconv.AppendUint(hex[:0], end, 16))
+	return sb.String()
 }
 
 func (sp *systemProcess) OpenMappingFile(m *RawMapping) (fs.File, error) {
@@ -594,6 +588,18 @@ func (sp *systemProcess) OpenMappingFile(m *RawMapping) (fs.File, error) {
 }
 
 func (sp *systemProcess) GetMappingFileLastModified(m *RawMapping) int64 {
+	if !m.IsFileBacked() {
+		return 0
+	}
+	if !sp.mainThreadExit {
+		// Stat the map_files magic symlink directly (1 syscall, no *os.File/finalizer).
+		var st unix.Stat_t
+		if err := unix.Stat(mapFilesPath(sp.procBase, m.Vaddr, m.Vaddr+m.Length), &st); err == nil {
+			return st.Mtim.Nano()
+		}
+		return 0
+	}
+	// Fall back to openInRoot + Fstat when the main thread has exited.
 	f, err := sp.getMappingFile(m)
 	if err != nil {
 		return 0

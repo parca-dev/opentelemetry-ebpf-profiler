@@ -94,7 +94,7 @@ func TestPCSampleCustomLabelTraceLink(t *testing.T) {
 		libpf.Intern("tenant"):            libpf.Intern("acme"),
 		libpf.Intern("cuda_stall_reason"): libpf.Intern("launch-value"),
 	}}
-	trace.Frames.Append(&libpf.Frame{Type: libpf.CUDAKernelFrame, AddressOrLineno: 42})
+	trace.Frames.Append(&libpf.Frame{Type: libpf.CUDAFrame, AddressOrLineno: 42})
 	originalLabels := maps.Clone(trace.CustomLabels)
 	require.Empty(t, InterceptTrace(trace, &samples.TraceEventMeta{
 		PID: pid, Timestamp: libpf.UnixTime64(time.Now().UnixNano()), ProfileType: ProfileTypeCuda,

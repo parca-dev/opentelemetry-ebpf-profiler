@@ -287,7 +287,7 @@ var (
 type SymbolizedCudaTrace struct {
 	Trace         *libpf.Trace
 	Meta          *samples.TraceEventMeta
-	CUDAFrameIdx  int // index of CUDAKernelFrame in Trace.Frames
+	CUDAFrameIdx  int // index of CUDAFrame in Trace.Frames
 	CorrelationID uint32
 	CBID          int32
 	// StoredAtNs is time.Now().UnixNano() at the moment this trace first entered
@@ -1041,7 +1041,7 @@ func InterceptTrace(trace *libpf.Trace, meta *samples.TraceEventMeta) []CudaTrac
 	var correlationID uint32
 	var cbid int32
 	for i, uniqueFrame := range trace.Frames {
-		if uniqueFrame.Value().Type == libpf.CUDAKernelFrame {
+		if uniqueFrame.Value().Type == libpf.CUDAFrame {
 			cudaFrameIdx = i
 			packed := uint64(uniqueFrame.Value().AddressOrLineno)
 			correlationID = uint32(packed)
@@ -1050,7 +1050,7 @@ func InterceptTrace(trace *libpf.Trace, meta *samples.TraceEventMeta) []CudaTrac
 		}
 	}
 	if cudaFrameIdx < 0 {
-		log.Errorf("[cuda] CUDA trace has no CUDAKernelFrame")
+		log.Errorf("[cuda] CUDA trace has no CUDAFrame")
 		return nil
 	}
 

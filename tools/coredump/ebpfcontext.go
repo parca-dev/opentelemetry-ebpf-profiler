@@ -6,7 +6,6 @@ package main
 import (
 	"unsafe"
 
-	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/process"
 	"go.opentelemetry.io/ebpf-profiler/remotememory"
 	"go.opentelemetry.io/ebpf-profiler/support"
@@ -22,8 +21,8 @@ import "C"
 
 // ebpfContext is the context for EBPF code regarding the process it's unwinding.
 type ebpfContext struct {
-	// trace will contain the trace from the CGO executed eBPF unwinding code
-	trace libpf.EbpfTrace
+	// traceBuf holds the raw trace record for the process manager.
+	traceBuf []byte
 
 	// remotememory provides access to the target process memory space
 	remoteMemory remotememory.RemoteMemory
@@ -43,9 +42,9 @@ type ebpfContext struct {
 	// support is needed to handle the prefix lookup.
 	pidToPageMapping map[C.PIDPage]unsafe.Pointer
 
-	// pidToPageMapping is the equivalent ebpf map implemented in Go. Special
-	// support is needed to handle the key structure.
-	stackDeltaPageToInfo map[C.StackDeltaPageKey]unsafe.Pointer
+	// exeIDToStackDeltaMeta is the equivalent ebpf map implemented in Go.
+	// Special support is needed to handle the key structure.
+	exeIDToStackDeltaMeta map[C.u64]unsafe.Pointer
 
 	// exeIDToStackDeltaMaps is the equivalent ebpf map implemented in Go.
 	// Implemented separately to handle the nested map, and improve performance.
@@ -80,11 +79,10 @@ var ebpfContextMap = map[C.u64]*ebpfContext{}
 func newEBPFContext(pr process.Process, faultAddresses map[uintptr]int) *ebpfContext {
 	pid := pr.PID()
 	ctx := &ebpfContext{
-		trace:                 libpf.EbpfTrace{PID: pid},
 		remoteMemory:          pr.GetRemoteMemory(),
 		PIDandTGID:            C.u64(pid) << 32,
 		pidToPageMapping:      make(map[C.PIDPage]unsafe.Pointer),
-		stackDeltaPageToInfo:  make(map[C.StackDeltaPageKey]unsafe.Pointer),
+		exeIDToStackDeltaMeta: make(map[C.u64]unsafe.Pointer),
 		exeIDToStackDeltaMaps: make(map[C.u64]unsafe.Pointer),
 		maps:                  make(map[unsafe.Pointer]map[any]unsafe.Pointer),
 		perCPURecord:          C.malloc(C.sizeof_PerCPURecord),
@@ -121,9 +119,9 @@ func (ec *ebpfContext) release() {
 		C.free(pageInfo)
 		delete(ec.pidToPageMapping, pidPage)
 	}
-	for deltaKey, deltaInfo := range ec.stackDeltaPageToInfo {
-		C.free(deltaInfo)
-		delete(ec.stackDeltaPageToInfo, deltaKey)
+	for fileID, meta := range ec.exeIDToStackDeltaMeta {
+		C.free(meta)
+		delete(ec.exeIDToStackDeltaMeta, fileID)
 	}
 
 	for fileID, stackDeltaMap := range ec.exeIDToStackDeltaMaps {

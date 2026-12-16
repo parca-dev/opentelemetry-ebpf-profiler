@@ -11,6 +11,7 @@ import (
 
 /*
 #include "./ebpf/types.h"
+#include "./ebpf/usdt_defs.h"
 #include "./ebpf/frametypes.h"
 #include "./ebpf/v8_tracer.h"
 #include "./ebpf/luajit.h"
@@ -31,9 +32,10 @@ const (
 	FrameMarkerDotnet     = C.FRAME_MARKER_DOTNET
 	FrameMarkerLuaJIT     = C.FRAME_MARKER_LUAJIT
 	FrameMarkerBEAM       = C.FRAME_MARKER_BEAM
+	FrameMarkerGo         = C.FRAME_MARKER_GO
+	FrameMarkerCUDA       = C.FRAME_MARKER_CUDA
 	FrameMarkerCUDAKernel = C.FRAME_MARKER_CUDA_KERNEL
 	FrameMarkerCUDAPC     = C.FRAME_MARKER_CUDA_PC
-	FrameMarkerGo         = C.FRAME_MARKER_GO
 )
 
 const (
@@ -53,7 +55,6 @@ const (
 	ProgUnwindV8       = C.PROG_UNWIND_V8
 	ProgUnwindDotnet   = C.PROG_UNWIND_DOTNET
 	ProgUnwindDotnet10 = C.PROG_UNWIND_DOTNET10
-	ProgGoLabels       = C.PROG_GO_LABELS
 	ProgUnwindBEAM     = C.PROG_UNWIND_BEAM
 	ProgUnwindLuaJIT   = C.PROG_UNWIND_LUAJIT
 )
@@ -68,6 +69,11 @@ const (
 	EventTypeGenericPID = C.EVENT_TYPE_GENERIC_PID
 )
 
+const (
+	SysAnalysisReadMem  = C.SYS_ANALYSIS_READ_MEM
+	SysAnalysisReadTask = C.SYS_ANALYSIS_READ_TASK
+)
+
 const UnwindInfoMaxEntries = C.UNWIND_INFO_MAX_ENTRIES
 
 const (
@@ -77,6 +83,37 @@ const (
 const (
 	BitWidthPID  = C.BIT_WIDTH_PID
 	BitWidthPage = C.BIT_WIDTH_PAGE
+)
+
+const (
+	USDTMaxArguments = C.USDT_MAX_ARGUMENTS
+
+	USDTArgumentConstant            uint8 = C.USDT_ARGUMENT_CONSTANT
+	USDTArgumentRegister            uint8 = C.USDT_ARGUMENT_REGISTER
+	USDTArgumentRegisterDereference uint8 = C.USDT_ARGUMENT_REGISTER_DEREFERENCE
+
+	USDTAMD64PtRegsRAXOffset uint16 = C.USDT_AMD64_PT_REGS_RAX_OFFSET
+	USDTAMD64PtRegsRBXOffset uint16 = C.USDT_AMD64_PT_REGS_RBX_OFFSET
+	USDTAMD64PtRegsRCXOffset uint16 = C.USDT_AMD64_PT_REGS_RCX_OFFSET
+	USDTAMD64PtRegsRDXOffset uint16 = C.USDT_AMD64_PT_REGS_RDX_OFFSET
+	USDTAMD64PtRegsRSIOffset uint16 = C.USDT_AMD64_PT_REGS_RSI_OFFSET
+	USDTAMD64PtRegsRDIOffset uint16 = C.USDT_AMD64_PT_REGS_RDI_OFFSET
+	USDTAMD64PtRegsRBPOffset uint16 = C.USDT_AMD64_PT_REGS_RBP_OFFSET
+	USDTAMD64PtRegsRSPOffset uint16 = C.USDT_AMD64_PT_REGS_RSP_OFFSET
+	USDTAMD64PtRegsR8Offset  uint16 = C.USDT_AMD64_PT_REGS_R8_OFFSET
+	USDTAMD64PtRegsR9Offset  uint16 = C.USDT_AMD64_PT_REGS_R9_OFFSET
+	USDTAMD64PtRegsR10Offset uint16 = C.USDT_AMD64_PT_REGS_R10_OFFSET
+	USDTAMD64PtRegsR11Offset uint16 = C.USDT_AMD64_PT_REGS_R11_OFFSET
+	USDTAMD64PtRegsR12Offset uint16 = C.USDT_AMD64_PT_REGS_R12_OFFSET
+	USDTAMD64PtRegsR13Offset uint16 = C.USDT_AMD64_PT_REGS_R13_OFFSET
+	USDTAMD64PtRegsR14Offset uint16 = C.USDT_AMD64_PT_REGS_R14_OFFSET
+	USDTAMD64PtRegsR15Offset uint16 = C.USDT_AMD64_PT_REGS_R15_OFFSET
+	USDTAMD64PtRegsRIPOffset uint16 = C.USDT_AMD64_PT_REGS_RIP_OFFSET
+
+	USDTARM64PtRegsX0Offset     uint16 = C.USDT_ARM64_PT_REGS_X0_OFFSET
+	USDTARM64PtRegsRegisterSize uint16 = C.USDT_ARM64_PT_REGS_REGISTER_SIZE
+	USDTARM64PtRegsSPOffset     uint16 = C.USDT_ARM64_PT_REGS_SP_OFFSET
+	USDTARM64PtRegsPCOffset     uint16 = C.USDT_ARM64_PT_REGS_PC_OFFSET
 )
 
 const (
@@ -110,9 +147,13 @@ type OffsetRange C.OffsetRange
 type PIDPage C.PIDPage
 type PIDPageMappingInfo C.PIDPageMappingInfo
 type PIDNamespaceLayout C.PIDNamespaceLayout
+type USDTArgumentSpec C.USDTArgumentSpec
+type USDTSpec C.USDTSpec
+type USDTSpecKey C.USDTSpecKey
 type StackDelta C.StackDelta
-type StackDeltaPageInfo C.StackDeltaPageInfo
-type StackDeltaPageKey C.StackDeltaPageKey
+type StackDeltaPair C.StackDeltaPair
+type StackDeltaMeta C.StackDeltaMeta
+type StackDeltaPageDesc C.StackDeltaPageDesc
 type SystemAnalysis C.SystemAnalysis
 type TSDInfo C.TSDInfo
 type TLSVarInfo C.TLSVarInfo
@@ -347,5 +388,6 @@ var MetricsTranslation = []metrics.MetricID{
 	C.metricID_UnwindThreadContextErrReadThreadCtxBuf:     metrics.IDUnwindThreadContextErrReadThreadCtxBuf,
 	C.metricID_UnwindThreadContextReadSuccesses:           metrics.IDUnwindThreadContextReadSuccesses,
 	C.metricID_UnwindThreadContextAttrsTruncated:          metrics.IDUnwindThreadContextAttrsTruncated,
+	C.metricID_NestedEventDrop:                            metrics.IDNestedEventDrop,
 	C.metricID_CUPTIEventsRingbufFull:                     metrics.IDCUPTIEventsRingbufFull,
 }

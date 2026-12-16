@@ -81,7 +81,7 @@ func TestCUDATraceIdentityStability(t *testing.T) {
 	makeTrace := func(correlationID uint32, nativeAddr uint64) *libpf.Trace {
 		trace := &libpf.Trace{}
 		trace.Frames = append(trace.Frames, unique.Make(libpf.Frame{
-			Type:            libpf.CUDAKernelFrame,
+			Type:            libpf.CUDAFrame,
 			AddressOrLineno: packCudaID(correlationID, 1),
 		}))
 		trace.Frames = append(trace.Frames, unique.Make(libpf.Frame{
@@ -101,7 +101,7 @@ func TestCUDATraceIdentityStability(t *testing.T) {
 	// Simulate what prepTrace does: replace CUDA frame with kernel name.
 	for _, tr := range []*libpf.Trace{tr1, tr2, tr3} {
 		tr.Frames[0] = unique.Make(libpf.Frame{
-			Type:         libpf.CUDAKernelFrame,
+			Type:         libpf.CUDAFrame,
 			FunctionName: libpf.Intern("_Z6kernelv"),
 		})
 	}
@@ -112,14 +112,14 @@ func TestCUDATraceIdentityStability(t *testing.T) {
 
 // makeSymbolizedTrace builds a libpf.Trace that looks like what HandleTrace
 // produces for a CUDA trace: frames before cudaFrameIdx are native, then the
-// CUDAKernelFrame (with packed cuda_id in AddressOrLineno), then more native frames.
+// CUDAFrame (with packed cuda_id in AddressOrLineno), then more native frames.
 func makeSymbolizedTrace(cudaFrameIdx int, nativeFrameCount int,
 	correlationID uint32, cbid int32) *libpf.Trace {
 	trace := &libpf.Trace{}
 	for i := range cudaFrameIdx + 1 + nativeFrameCount {
 		if i == cudaFrameIdx {
 			trace.Frames = append(trace.Frames, unique.Make(libpf.Frame{
-				Type:            libpf.CUDAKernelFrame,
+				Type:            libpf.CUDAFrame,
 				AddressOrLineno: packCudaID(correlationID, cbid),
 			}))
 		} else {
@@ -169,7 +169,7 @@ func TestAddTraceAndTimes(t *testing.T) {
 
 	// Verify the CUDA frame got the kernel name and zeroed AddressOrLineno.
 	cudaFrame := out.Trace.Frames[0].Value()
-	assert.Equal(t, libpf.CUDAKernelFrame, cudaFrame.Type)
+	assert.Equal(t, libpf.CUDAFrame, cudaFrame.Type)
 	assert.Equal(t, libpf.AddressOrLineno(0), cudaFrame.AddressOrLineno,
 		"correlation ID should be zeroed in output")
 	assert.Equal(t, "_Z9myKernelPfS_i", cudaFrame.FunctionName.String())
@@ -345,7 +345,7 @@ func TestCUDAFrameIdxNonZero(t *testing.T) {
 
 	// The CUDA frame at index 2 should have the kernel name.
 	cudaFrame := outputs[0].Trace.Frames[2].Value()
-	assert.Equal(t, libpf.CUDAKernelFrame, cudaFrame.Type)
+	assert.Equal(t, libpf.CUDAFrame, cudaFrame.Type)
 	assert.Equal(t, "_Z4testv", cudaFrame.FunctionName.String())
 
 	// The non-CUDA frames should be untouched.

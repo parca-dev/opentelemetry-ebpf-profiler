@@ -31,7 +31,6 @@ void bpf_log(const char *fmt, ...)
 
 #include "../../support/ebpf/beam_tracer.ebpf.c"
 #include "../../support/ebpf/dotnet_tracer.ebpf.c"
-#include "../../support/ebpf/go_labels.ebpf.c"
 #include "../../support/ebpf/hotspot_tracer.ebpf.c"
 #include "../../support/ebpf/interpreter_dispatcher.ebpf.c"
 #include "../../support/ebpf/luajit_tracer.ebpf.c"
@@ -43,15 +42,13 @@ void bpf_log(const char *fmt, ...)
 #include "../../support/ebpf/system_config.ebpf.c"
 #include "../../support/ebpf/v8_tracer.ebpf.c"
 
-void initialize_rodata_variables(u64 new_inv_pac_mask, int new_ruby_skip_native_resume)
+void initialize_rodata_variables(
+  u64 new_inv_pac_mask, int new_ruby_skip_native_resume, u16 new_origin_id_sampling)
 {
   // Initialize variables set via RODATA.
   inverse_pac_mask        = new_inv_pac_mask;
   ruby_skip_native_resume = new_ruby_skip_native_resume;
-
-  // collect_trace rejects origin == 0. Use UINT16_MAX as a placeholder since
-  // the coredump test harness has no real origin registry.
-  origin_id_sampling = UINT16_MAX;
+  origin_id_sampling      = new_origin_id_sampling;
 }
 
 int unwind_traces(u64 id, int debug, u64 tp_base, void *ctx)
@@ -81,7 +78,7 @@ long bpf_ringbuf_output(UNUSED void *ringbuf, void *data, UNUSED u64 size, UNUSE
   return __cgo_ctx->ret = __bpf_copy_frame(__cgo_ctx->id, data);
 }
 
-int bpf_tail_call(void *ctx, UNUSED void *map, int index)
+int call_unwind_program(void *ctx, int index)
 {
   switch (index) {
   case PROG_UNWIND_STOP: return unwind_stop(ctx);
@@ -96,7 +93,6 @@ int bpf_tail_call(void *ctx, UNUSED void *map, int index)
   case PROG_UNWIND_DOTNET10: return unwind_dotnet10(ctx);
   case PROG_UNWIND_BEAM: return unwind_beam(ctx);
   case PROG_UNWIND_LUAJIT: return unwind_luajit(ctx);
-  case PROG_GO_LABELS: return go_labels(ctx);
   default: return -1;
   }
 }

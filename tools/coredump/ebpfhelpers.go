@@ -15,11 +15,11 @@ import (
 	"math/bits"
 	"unsafe"
 
-	"go.opentelemetry.io/ebpf-profiler/libpf/pfunsafe"
-	"go.opentelemetry.io/ebpf-profiler/support"
-	"go.opentelemetry.io/ebpf-profiler/times"
+	"golang.org/x/sys/unix"
 
 	"go.opentelemetry.io/ebpf-profiler/internal/log"
+	"go.opentelemetry.io/ebpf-profiler/support"
+	"go.opentelemetry.io/ebpf-profiler/times"
 )
 
 /*
@@ -36,6 +36,15 @@ func __bpf_log(buf unsafe.Pointer, sz C.int) {
 
 //export bpf_ktime_get_ns
 func bpf_ktime_get_ns() C.u64 {
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
+		return 0
+	}
+	return C.u64(ts.Nano())
+}
+
+//export bpf_ktime_get_boot_ns
+func bpf_ktime_get_boot_ns() C.u64 {
 	return C.u64(times.GetKTime())
 }
 
@@ -113,14 +122,15 @@ func __bpf_map_lookup_elem(id C.u64, mapdef unsafe.Pointer, keyptr unsafe.Pointe
 		unsafe.Pointer(&C.v8_procs),
 		unsafe.Pointer(&C.cl_procs),
 		unsafe.Pointer(&C.go_procs),
-		unsafe.Pointer(&C.luajit_procs):
+		unsafe.Pointer(&C.luajit_procs),
+		unsafe.Pointer(&C.thread_context_procs):
 		if innerMap, ok := ctx.maps[mapdef]; ok {
 			if val, ok := innerMap[*(*C.u32)(keyptr)]; ok {
 				return val
 			}
 		}
-	case unsafe.Pointer(&C.stack_delta_page_to_info):
-		return ctx.stackDeltaPageToInfo[*(*C.StackDeltaPageKey)(keyptr)]
+	case unsafe.Pointer(&C.exe_id_to_stackdelta_meta):
+		return ctx.exeIDToStackDeltaMeta[*(*C.u64)(keyptr)]
 	case unsafe.Pointer(&C.exe_id_to_8_stack_deltas), unsafe.Pointer(&C.exe_id_to_9_stack_deltas),
 		unsafe.Pointer(&C.exe_id_to_10_stack_deltas), unsafe.Pointer(&C.exe_id_to_11_stack_deltas),
 		unsafe.Pointer(&C.exe_id_to_12_stack_deltas), unsafe.Pointer(&C.exe_id_to_13_stack_deltas),
@@ -137,7 +147,7 @@ func __bpf_map_lookup_elem(id C.u64, mapdef unsafe.Pointer, keyptr unsafe.Pointe
 	case stackDeltaInnerMap:
 		key := uintptr(*(*C.u32)(keyptr))
 		if deltas, ok := ctx.exeIDToStackDeltaMaps[ctx.stackDeltaFileID]; ok {
-			return unsafe.Add(deltas, key*C.sizeof_StackDelta)
+			return unsafe.Add(deltas, key*C.sizeof_StackDeltaPair)
 		}
 	}
 	return unsafe.Pointer(uintptr(0))
@@ -150,13 +160,9 @@ func __bpf_copy_frame(id C.u64, trace *C.Trace) C.long {
 		log.Errorf("coredump trace unexpectedly has kernel_frame_end %d", trace.kernel_frame_end)
 		return -1
 	}
-	// Context values precede the frames. Copy both once and expose
-	// non-overlapping slices of the pooled buffer.
-	sz := trace.frame_data_end
-	copy(pfunsafe.FromSlice(ctx.trace.FrameDataBuf[:sz/8]), pfunsafe.FromSlice(trace.variable_data[:sz]))
-	numContextValues := trace.context_value_end / 8
-	ctx.trace.ContextValues = ctx.trace.FrameDataBuf[:numContextValues:numContextValues]
-	ctx.trace.FrameData = ctx.trace.FrameDataBuf[numContextValues : sz/8 : sz/8]
-	ctx.trace.NumFrames = uint16(trace.num_frames)
+	// Copy the raw record the eBPF send_trace would hand to the ring
+	// buffer.
+	sz := unsafe.Offsetof(trace.variable_data) + uintptr(trace.variable_data_end)
+	ctx.traceBuf = append(ctx.traceBuf[:0], sliceBuffer(unsafe.Pointer(trace), C.int(sz))...)
 	return 0
 }

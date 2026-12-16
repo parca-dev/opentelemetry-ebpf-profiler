@@ -17,7 +17,8 @@ struct system_analysis_t {
 } system_analysis SEC(".maps");
 
 // read_kernel_memory reads data from given kernel address. This is
-// invoked once on entry to bpf() syscall on the given pid context.
+// invoked once on entry to bpf() syscall of the requesting thread,
+// which is guarded and pinned by tid.
 SEC("tracepoint/syscalls/sys_enter_bpf")
 int read_kernel_memory(UNUSED void *ctx)
 {
@@ -29,21 +30,21 @@ int read_kernel_memory(UNUSED void *ctx)
     return 0;
   }
 
-  u32 pid = 0;
-  u32 tid = 0;
-  if (!get_pid_tgid(&pid, &tid) || sys->pid != pid) {
+  u32 pid = 0, tid = 0;
+  if (sys->type != SYS_ANALYSIS_READ_MEM || !get_pid_tgid(&pid, &tid) || sys->tid != tid) {
     // Execute the hook only in the context of the requesting task.
     return 0;
   }
 
   // Handle the read request
-  sys->err = (s32)bpf_probe_read_kernel(sys->code, sizeof(sys->code), (void *)sys->address);
+  u32 len  = MIN(sys->size, sizeof(sys->code));
+  sys->err = (s32)bpf_probe_read_kernel(sys->code, len, (void *)sys->address);
   if (sys->err) {
     DEBUG_PRINT("Failed to read code from 0x%lx: %d", sys->address, sys->err);
   }
 
   // Mark request handled once the helper has finished populating the result.
-  sys->pid = 0;
+  sys->tid = 0;
 
   return 0;
 }
@@ -63,9 +64,8 @@ int read_task_struct(struct bpf_raw_tracepoint_args *ctx)
     return 0;
   }
 
-  u32 pid = 0;
-  u32 tid = 0;
-  if (!get_pid_tgid(&pid, &tid) || sys->pid != pid) {
+  u32 pid = 0, tid = 0;
+  if (sys->type != SYS_ANALYSIS_READ_TASK || !get_pid_tgid(&pid, &tid) || sys->tid != tid) {
     // Execute the hook only in the context of the requesting task.
     return 0;
   }
@@ -80,13 +80,14 @@ int read_task_struct(struct bpf_raw_tracepoint_args *ctx)
   sys->address = (u64)regs;
 
   // Execute the read request.
-  sys->err = (s32)bpf_probe_read_kernel(sys->code, sizeof(sys->code), (void *)addr);
+  u32 len  = MIN(sys->size, sizeof(sys->code));
+  sys->err = (s32)bpf_probe_read_kernel(sys->code, len, (void *)addr);
   if (sys->err) {
     DEBUG_PRINT("Failed to read task_struct from 0x%lx: %d", addr, sys->err);
   }
 
   // Mark request handled once the helper has finished populating the result.
-  sys->pid = 0;
+  sys->tid = 0;
 
   return 0;
 }

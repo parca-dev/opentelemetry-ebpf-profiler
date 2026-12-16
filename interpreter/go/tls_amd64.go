@@ -18,13 +18,7 @@ import (
 // storing the current g but "static" binaries it ends up as -80. There
 // may be dynamic relocating going on so just read it from a known
 // symbol if possible.
-func extractTLSGOffset(f *pfelf.File) (int32, error) {
-	pclntab, err := elfunwindinfo.NewGopclntab(f)
-	if err != nil {
-		return 0, err
-	}
-	defer pclntab.Close()
-
+func extractTLSGOffset(f *pfelf.File, pclntab *elfunwindinfo.Gopclntab) (int32, error) {
 	symbolName := "runtime.stackcheck"
 
 	// Dump of assembler code for function runtime.stackcheck:
@@ -35,9 +29,13 @@ func extractTLSGOffset(f *pfelf.File) (int32, error) {
 	// In some binaries offset is stored relative to RIP:
 	// 0x000000000017e34c0 <+0>: 	mov    0x40b9af9(%rip),%rcx        # 589cfc0 <runtime.tlsg@@Base+0x589cfc0>
 	// 0x000000000017e34c7 <+7>:	mov    %fs:(%rcx),%rax
-	sym, err := pclntab.LookupSymbol(libpf.SymbolName(symbolName))
-	if err != nil {
+	syms := []libpf.Symbol{{Name: libpf.SymbolName(symbolName)}}
+	if err := pclntab.LookupSymbols(syms); err != nil {
 		return 0, err
+	}
+	sym := syms[0]
+	if sym.Address == 0 {
+		return 0, libpf.ErrSymbolNotFound
 	}
 
 	sz := int(min(sym.Size, 128))

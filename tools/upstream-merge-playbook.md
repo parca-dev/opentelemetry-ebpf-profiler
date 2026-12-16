@@ -60,9 +60,8 @@ The default smoke test takes about a minute and stays on: `go vet`
 type-checks every package including tests, which catches upstream API changes
 that fork-only code uses but that merged without a textual conflict;
 `support/generate.sh` checks `support/types.go` is what upstream's generator
-produces; and `go test` runs the unit tests of every package except the Rust
-`symblib-capi` wrapper (so it links without the Rust lib). `--full-smoke` adds `make test`, which needs the Rust
-`symblib-capi` lib (`make rust-components`); run it once at the end.
+produces; and `go test` runs the unit tests (`./...`). `--full-smoke` adds
+`make test`; run it once at the end.
 
 ## What the script auto-resolves
 

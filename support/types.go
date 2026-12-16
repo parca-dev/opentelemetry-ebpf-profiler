@@ -24,9 +24,10 @@ const (
 	FrameMarkerDotnet     = 0xa
 	FrameMarkerLuaJIT     = 0xd
 	FrameMarkerBEAM       = 0xc
+	FrameMarkerGo         = 0xb
+	FrameMarkerCUDA       = 0xe
 	FrameMarkerCUDAKernel = 0xe
 	FrameMarkerCUDAPC     = 0xf
-	FrameMarkerGo         = 0xb
 )
 
 const (
@@ -46,9 +47,8 @@ const (
 	ProgUnwindV8       = 0x7
 	ProgUnwindDotnet   = 0x8
 	ProgUnwindDotnet10 = 0x9
-	ProgGoLabels       = 0xa
-	ProgUnwindBEAM     = 0xb
-	ProgUnwindLuaJIT   = 0xc
+	ProgUnwindBEAM     = 0xa
+	ProgUnwindLuaJIT   = 0xb
 )
 
 const (
@@ -61,15 +61,51 @@ const (
 	EventTypeGenericPID = 0x1
 )
 
-const UnwindInfoMaxEntries = 0x4000
+const (
+	SysAnalysisReadMem  = 0x1
+	SysAnalysisReadTask = 0x2
+)
+
+const UnwindInfoMaxEntries = 0x8000
 
 const (
-	MetricIDBeginCumulative = 0x82
+	MetricIDBeginCumulative = 0x83
 )
 
 const (
 	BitWidthPID  = 0x20
 	BitWidthPage = 0x40
+)
+
+const (
+	USDTMaxArguments = 0xc
+
+	USDTArgumentConstant            uint8 = 0x0
+	USDTArgumentRegister            uint8 = 0x1
+	USDTArgumentRegisterDereference uint8 = 0x2
+
+	USDTAMD64PtRegsRAXOffset uint16 = 0x50
+	USDTAMD64PtRegsRBXOffset uint16 = 0x28
+	USDTAMD64PtRegsRCXOffset uint16 = 0x58
+	USDTAMD64PtRegsRDXOffset uint16 = 0x60
+	USDTAMD64PtRegsRSIOffset uint16 = 0x68
+	USDTAMD64PtRegsRDIOffset uint16 = 0x70
+	USDTAMD64PtRegsRBPOffset uint16 = 0x20
+	USDTAMD64PtRegsRSPOffset uint16 = 0x98
+	USDTAMD64PtRegsR8Offset  uint16 = 0x48
+	USDTAMD64PtRegsR9Offset  uint16 = 0x40
+	USDTAMD64PtRegsR10Offset uint16 = 0x38
+	USDTAMD64PtRegsR11Offset uint16 = 0x30
+	USDTAMD64PtRegsR12Offset uint16 = 0x18
+	USDTAMD64PtRegsR13Offset uint16 = 0x10
+	USDTAMD64PtRegsR14Offset uint16 = 0x8
+	USDTAMD64PtRegsR15Offset uint16 = 0x0
+	USDTAMD64PtRegsRIPOffset uint16 = 0x80
+
+	USDTARM64PtRegsX0Offset     uint16 = 0x0
+	USDTARM64PtRegsRegisterSize uint16 = 0x8
+	USDTARM64PtRegsSPOffset     uint16 = 0xf8
+	USDTARM64PtRegsPCOffset     uint16 = 0x100
 )
 
 const (
@@ -133,23 +169,46 @@ type PIDNamespaceLayout struct {
 	Upid_ns_offset            uint32
 	Pid_namespace_inum_offset uint32
 }
+type USDTArgumentSpec struct {
+	Value_offset    uint64
+	Register_offset uint16
+	Kind            uint8
+	X_pad           [5]uint8
+}
+type USDTSpec struct {
+	Arguments [12]USDTArgumentSpec
+	Count     uint8
+	X_pad     [7]uint8
+}
+type USDTSpecKey struct {
+	Pid     uint32
+	X_pad   uint32
+	Address uint64
+}
 type StackDelta struct {
 	AddrLow    uint16
 	UnwindInfo uint16
 }
-type StackDeltaPageInfo struct {
-	FirstDelta uint32
-	NumDeltas  uint16
-	MapID      uint16
+type StackDeltaPair struct {
+	First  StackDelta
+	Second StackDelta
 }
-type StackDeltaPageKey struct {
-	FileID uint64
-	Page   uint64
+type StackDeltaMeta struct {
+	FirstPage uint32
+	NumPages  uint32
+	MapID     uint32
+}
+type StackDeltaPageDesc struct {
+	FirstPair    uint32
+	NumPairs     uint16
+	FallbackInfo uint16
 }
 type SystemAnalysis struct {
-	Address uint64
-	Pid     uint32
+	Type    uint32
+	Tid     uint32
+	Size    uint32
 	Err     int32
+	Address uint64
 	Code    [128]uint8
 }
 type TSDInfo struct {
@@ -179,8 +238,8 @@ type Trace struct {
 	Context_value_end uint16
 	Kernel_frame_end  uint16
 	Frame_data_end    uint16
-	Thread_label_end  uint16
 	Golang_label_end  uint16
+	Thread_label_end  uint16
 	Variable_data_end uint16
 	Num_frames        uint16
 	Origin            uint16
@@ -274,7 +333,7 @@ type PerlProcInfo struct {
 type PyProcInfo struct {
 	AutoTLSKeyAddr                 uint64
 	NoneStructAddr                 uint64
-	Tls_offset                     int16
+	Tls_tstate                     TLSVarInfo
 	TsdInfo                        TSDInfo
 	PyThreadState_frame            uint8
 	PyCFrame_current_frame         uint8
@@ -290,6 +349,7 @@ type PyProcInfo struct {
 	PyCodeObject_sizeof            uint8
 	Lasti_is_codeunit              uint8
 	Frame_is_cframe                uint8
+	Pad_cgo_0                      [6]byte
 }
 type RubyProcInfo struct {
 	Tls_ec                       TLSVarInfo
@@ -568,5 +628,6 @@ var MetricsTranslation = []metrics.MetricID{
 	0x7f: metrics.IDUnwindThreadContextErrReadThreadCtxBuf,
 	0x80: metrics.IDUnwindThreadContextReadSuccesses,
 	0x81: metrics.IDUnwindThreadContextAttrsTruncated,
+	0x82: metrics.IDNestedEventDrop,
 	0x77: metrics.IDCUPTIEventsRingbufFull,
 }

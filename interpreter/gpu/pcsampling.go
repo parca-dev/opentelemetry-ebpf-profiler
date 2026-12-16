@@ -58,7 +58,7 @@ func HandlePCSample(ev *CuptiPCSampleEvent, rep reporter.TraceReporter) {
 func buildGpuPCTrace(cpuTrace *SymbolizedCudaTrace, cubinMapping libpf.FrameMapping,
 	kernelName string, pcOffset uint64) *libpf.Trace {
 
-	// Count CPU frames (exclude the original CUDAKernelFrame).
+	// Count CPU frames (exclude the original CUDAFrame).
 	cpuFrameCount := 0
 	if cpuTrace != nil {
 		cpuFrameCount = max(len(cpuTrace.Trace.Frames)-1, 0)
@@ -75,7 +75,7 @@ func buildGpuPCTrace(cpuTrace *SymbolizedCudaTrace, cubinMapping libpf.FrameMapp
 		Mapping:         cubinMapping,
 	}))
 
-	// CPU frames from the correlated trace (skip its CUDAKernelFrame).
+	// CPU frames from the correlated trace (skip its CUDAFrame).
 	if cpuTrace != nil {
 		for i, f := range cpuTrace.Trace.Frames {
 			if i == cpuTrace.CUDAFrameIdx {

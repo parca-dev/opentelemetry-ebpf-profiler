@@ -77,9 +77,8 @@ type TraceEventMeta struct {
 	Timestamp     libpf.UnixTime64
 	CPU           uint32
 	ProfileType   *TypeMetadata
-	// ContextValues aliases the origin-specific value prefix in the pooled
-	// libpf.EbpfTrace. It is valid only while the trace event is being handled
-	// and must not be retained by the reporter.
+	// ContextValues alias the pooled trace buffer; valid only during
+	// handling, never retained.
 	ContextValues []uint64
 	PID, TID      libpf.PID
 	SpanID        libpf.SpanID
@@ -87,6 +86,15 @@ type TraceEventMeta struct {
 
 	// OriginData carries optional Origin-specific payload.
 	OriginData any
+}
+
+// ResourceKey returns the key of the resource the event belongs to.
+func (m *TraceEventMeta) ResourceKey() ResourceKey {
+	return ResourceKey{
+		ContainerID:    m.ContainerID,
+		ExecutablePath: m.ExecutablePath,
+		PID:            int64(m.PID),
+	}
 }
 
 // TraceEvents holds known information about a trace.
@@ -171,6 +179,44 @@ type SampleType struct {
 	Period *Period
 }
 
+// SnapshotSource produces self-contained profiles at each collection interval.
+// Probes implement it to report state that isn't tied to individual traces,
+// such as live heap snapshots aggregated from alloc/free correlation. The
+// tracer implements it too, combining the snapshots of all enabled probes for
+// the reporter.
+type SnapshotSource interface {
+	ProduceSnapshots() []SnapshotProfile
+}
+
+// SnapshotProfile is a set of snapshot samples produced by a probe's
+// SnapshotSource implementation at each collection interval. The reporter folds
+// them into the TraceEventsTree so they share the event-driven export path.
+type SnapshotProfile struct {
+	// ProfileType describes how the samples are exported. Snapshot profiles
+	// normally set OmitThreadContext, having no per-thread attribution.
+	ProfileType *TypeMetadata
+	Samples     []SnapshotSample
+}
+
+// SnapshotSample is a single sample row produced by a SnapshotSource probe.
+// It carries its resource metadata so reporting does not need to query the
+// producer's process state at the collection boundary.
+type SnapshotSample struct {
+	// ResourceKey identifies the process resource that owns this sample.
+	ResourceKey ResourceKey
+	// EnvVars are the reportable process environment variables. Like event
+	// samples, the first values seen for a resource in an interval are used.
+	EnvVars map[libpf.String]libpf.String
+	// ResourceAttrs are the OTel resource attributes captured by the producer.
+	// They initialize resources with no event-driven samples in the interval;
+	// metadata already collected from events takes precedence.
+	ResourceAttrs attribute.Set
+
+	TraceHash     libpf.TraceHash
+	Frames        libpf.Frames
+	ContextValues []uint64
+}
+
 // Period describes how a profile was sampled.
 type Period struct {
 	// Type describes what is measured per period (e.g. "cpu").
@@ -196,8 +242,13 @@ type TypeMetadata struct {
 	// AppendValues appends one reportable value per SampleTypes entry for a
 	// single event. It is required; AppendFirstContextValue suits origins with
 	// a single sample type. The function must consume ContextValues
-	// synchronously because they alias a pooled trace.
+	// synchronously because they may alias a pooled trace.
 	AppendValues func(dst []int64, meta *TraceEventMeta) []int64
+
+	// OmitThreadContext suppresses the per-sample thread and CPU attributes.
+	// Interval snapshots aggregate across threads and have no meaningful TID
+	// or CPU, so emitting zeros for them would misattribute the samples.
+	OmitThreadContext bool
 }
 
 // AppendFirstContextValue is the AppendValues for origins with a single sample

@@ -52,6 +52,8 @@ func keyForMapping(m *process.RawMapping) regionKey {
 type regionMap map[regionKey]uint32
 
 type luajitData struct {
+	// fileID keys the interpreter_offsets entry owned by this data.
+	fileID host.FileID
 	// The distance from the "g" pointer in the GG_State struct to the start of the dispatch table.
 	g2Dispatch uint16
 	// The distance from the "g" pointer in the GG_State struct to the start of the trace array
@@ -115,7 +117,11 @@ func (d *luajitData) Attach(ebpf interpreter.EbpfHandler, pid libpf.PID, _ libpf
 	}, nil
 }
 
-func (d *luajitData) Unload(_ interpreter.EbpfHandler) {}
+func (d *luajitData) Unload(ebpf interpreter.EbpfHandler) {
+	if err := ebpf.DeleteInterpreterOffsets(d.fileID); err != nil {
+		log.Warnf("Failed to unload LuaJIT interpreter offsets: %v", err)
+	}
+}
 
 // UsesAnonymousMappings reports that LuaJIT executes JIT-compiled traces from
 // anonymous memory. Upstream #1473 uses this to decide whether a VMA miss on an
@@ -176,6 +182,7 @@ func Loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpr
 	if err != nil {
 		return nil, err
 	}
+	ljd.fileID = info.FileID()
 
 	logf("lj: offsets %+v", ljd)
 

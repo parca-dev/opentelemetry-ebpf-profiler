@@ -266,9 +266,6 @@ const (
 	// Current size of the unwind info array
 	IDUnwindInfoArraySize = 133
 
-	// Current size of the stack delta pages hash map
-	IDHashmapNumStackDeltaPages = 134
-
 	// Number of attempted V8 unwinds
 	IDUnwindV8Attempts = 136
 
@@ -431,12 +428,6 @@ const (
 	// Number of times updating an element in exeIDToStackDeltas failed
 	IDExeIDToStackDeltasUpdate = 196
 
-	// Number of times updating an element in stackDeltaPageToInfo failed
-	IDStackDeltaPageToInfoUpdate = 198
-
-	// Number of times deleting an element from stackDeltaPageToInfo failed
-	IDStackDeltaPageToInfoDelete = 199
-
 	// Number of times updating an element in pidPageToMappingInfo failed
 	IDPidPageToMappingInfoUpdate = 200
 
@@ -550,9 +541,6 @@ const (
 
 	// Number of times batch updating elements in exeIDToStackDeltas failed
 	IDExeIDToStackDeltasBatchUpdate = 251
-
-	// Number of times batch updating elements in stackDeltaPageToInfo failed
-	IDStackDeltaPageToInfoBatchUpdate = 252
 
 	// Number of times batch deleting elements from pidPageToMappingInfo failed
 	IDPidPageToMappingInfoBatchDelete = 253
@@ -710,63 +698,78 @@ const (
 	// Number of processes whose published thread-context label schema was rejected
 	IDThreadContextSchemaRejected = 312
 
+	// Number of times updating an element in usdt_specs failed
+	IDUSDTSpecsUpdate = 313
+
+	// Number of times updating an element in exeIDToStackDeltaMeta failed
+	IDExeIDToStackDeltaMetaUpdate = 314
+
+	// Number of times deleting an element from exeIDToStackDeltaMeta failed
+	IDExeIDToStackDeltaMetaDelete = 315
+
+	// Memory of the per-executable stack delta inner arrays (2^bucket elements x sizeof(StackDeltaPair), summed over loaded executables). Array maps are fully allocated on creation; kernel object overhead is not included
+	IDStackDeltaInnerBytes = 316
+
+	// Number of probe events dropped because the per-CPU record was already in use by an in-flight unwind of another probe on the same CPU
+	IDNestedEventDrop = 317
+
 	// Number of successes adding native custom labels
-	IDUnwindNativeCustomLabelsAddSuccesses = 313
+	IDUnwindNativeCustomLabelsAddSuccesses = 318
 
 	// Number of attempts to read Node.js custom labels
-	IDUnwindNodeCustomLabelsAttempts = 314
+	IDUnwindNodeCustomLabelsAttempts = 319
 
 	// Number of successful reads of Node.js custom labels
-	IDUnwindNodeCustomLabelsSuccesses = 315
+	IDUnwindNodeCustomLabelsSuccesses = 320
 
 	// Number of failed attempts to read Node.js custom labels
-	IDUnwindNodeCustomLabelsFailures = 316
+	IDUnwindNodeCustomLabelsFailures = 321
 
 	// Number of GPU timing events waiting for matching traces
-	IDCudaTimesAwaitingTraces = 318
+	IDCudaTimesAwaitingTraces = 323
 
 	// Number of GPU traces waiting for matching timing events
-	IDCudaTracesAwaitingTimes = 319
+	IDCudaTracesAwaitingTimes = 324
 
 	// Number of GPU timing entries cleared due to threshold
-	IDCudaTimesCleared = 320
+	IDCudaTimesCleared = 325
 
 	// Number of GPU trace entries cleared due to threshold
-	IDCudaTracesCleared = 321
+	IDCudaTracesCleared = 326
 
 	// Number of failures to read LuaJIT context pointer
-	IDUnwindLuaJITErrNoContext = 322
+	IDUnwindLuaJITErrNoContext = 327
 
 	// Number of failures in context pointer validity check
-	IDUnwindLuaJITErrLMismatch = 323
+	IDUnwindLuaJITErrLMismatch = 328
 
 	// Number of pending PC sample events dropped at retention-window eviction (correlation trace never arrived)
-	IDCudaPendingPCSamplesEvicted = 324
+	IDCudaPendingPCSamplesEvicted = 329
 
 	// Number of failures to get TSD base for native custom labels
-	IDUnwindNativeCustomLabelsErrReadTsdBase = 325
+	IDUnwindNativeCustomLabelsErrReadTsdBase = 330
 
 	// Number of failures to read native custom labels thread-local object
-	IDUnwindNativeCustomLabelsErrReadData = 326
+	IDUnwindNativeCustomLabelsErrReadData = 331
 
 	// Number of failures to read native custom labels key buffer
-	IDUnwindNativeCustomLabelsErrReadKey = 327
+	IDUnwindNativeCustomLabelsErrReadKey = 332
 
 	// Number of failures to read native custom labels value buffer
-	IDUnwindNativeCustomLabelsErrReadValue = 328
+	IDUnwindNativeCustomLabelsErrReadValue = 333
 
 	// Number of successful reads of native custom labels
-	IDUnwindNativeCustomLabelsReadSuccesses = 329
+	IDUnwindNativeCustomLabelsReadSuccesses = 334
 
 	// Total number of failures to add native custom labels
-	IDUnwindNativeCustomLabelsAddErrors = 330
+	IDUnwindNativeCustomLabelsAddErrors = 335
 
 	// Number of cupti_events ringbuf reserve failures (GPU events dropped)
-	IDCUPTIEventsRingbufFull = 331
+	IDCUPTIEventsRingbufFull = 336
 
 	// Number of failed reads of a CUDA kernel name from process memory (name reported empty)
-	IDCudaKernelNameReadErrors = 332
+	IDCudaKernelNameReadErrors = 337
 
 	// max number of ID values, keep this as *last entry*
-	IDMax = 333
+	IDMax = 338
 )

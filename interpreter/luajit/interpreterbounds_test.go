@@ -13,6 +13,9 @@ package luajit
 
 import (
 	"debug/elf"
+	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -22,14 +25,18 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/libpf/pfelf"
 	"go.opentelemetry.io/ebpf-profiler/nativeunwind/elfunwindinfo"
 	"go.opentelemetry.io/ebpf-profiler/support"
-	"go.opentelemetry.io/ebpf-profiler/tools/coredump/cloudstore"
-	"go.opentelemetry.io/ebpf-profiler/tools/coredump/modulestore"
+	zstpak "go.opentelemetry.io/ebpf-profiler/tools/zstpak/lib"
 	"go.opentelemetry.io/ebpf-profiler/util"
 )
 
 // moduleCacheDir is tools/coredump's module cache, shared so this test and the
 // coredump test don't download the same fixtures twice. It is gitignored there.
-const moduleCacheDir = "../../tools/coredump/modulecache"
+const (
+	moduleCacheDir  = "../../tools/coredump/modulecache"
+	gcsBucketEnvVar = "COREDUMP_GCS_BUCKET"
+	// publicReadURL mirrors tools/coredump/cloudstore.PublicReadURL(); keep them in sync.
+	publicReadURL = "https://axtwf1hkrwcy.objectstorage.us-sanjose-1.oci.customer-oci.com/p/sm-wftyyzHJkBghWeexmK1o5ArimNwZC-5eBej5Lx4e46sLVHtO_y7Zf7FZgoIu_/n/axtwf1hkrwcy/b/ebpf-profiling-coredumps/o/"
+)
 
 // The interpreter-bounds cases deliberately use the same /usr/bin/luajit binaries
 // as tools/coredump/testdata/{amd64,arm64}/fib-lua.json, addressed by the same
@@ -87,20 +94,87 @@ var interpreterBoundsCases = []struct {
 	},
 }
 
-func TestExtractInterpreterBounds(t *testing.T) {
-	// Reads resolve over plain HTTP against the public read URLs; the S3 client is
-	// only used for uploads and listings.
-	store, err := modulestore.New(nil, cloudstore.PublicReadURL(),
-		cloudstore.ModulestoreS3Bucket(), moduleCacheDir)
-	require.NoError(t, err)
+func downloadModuleTo(url, localPath string) error {
+	resp, err := http.Get(url)
+	if err != nil {
+		return fmt.Errorf("failed to request file: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("store returned %d %s", resp.StatusCode, body)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(localPath), "tmp.")
+	if err != nil {
+		return fmt.Errorf("failed to create local file: %w", err)
+	}
+	tmpName := tmp.Name()
+	if _, err := io.Copy(tmp, resp.Body); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("failed to receive file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("failed to flush file to disk: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("failed to close local file: %w", err)
+	}
+	if err := os.Rename(tmpName, localPath); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("failed to move file to final location: %w", err)
+	}
+	return nil
+}
 
+func unpackCachedModule(ref, outPath string) error {
+	if err := os.MkdirAll(moduleCacheDir, 0o750); err != nil {
+		return err
+	}
+	localPath := filepath.Join(moduleCacheDir, ref)
+	if _, err := os.Stat(localPath); os.IsNotExist(err) {
+		key := "module-store/" + ref
+		if err := downloadModuleTo(publicReadURL+key, localPath); err != nil {
+			bucket := os.Getenv(gcsBucketEnvVar)
+			if bucket == "" {
+				return err
+			}
+			fallbackURL := fmt.Sprintf("https://storage.googleapis.com/%s/%s", bucket, key)
+			if fallbackErr := downloadModuleTo(fallbackURL, localPath); fallbackErr != nil {
+				return fmt.Errorf("failed to fetch from primary storage (%w) and GCS fallback (%w)", err, fallbackErr)
+			}
+		}
+	} else if err != nil {
+		return err
+	}
+
+	zf, err := zstpak.Open(localPath)
+	if err != nil {
+		return fmt.Errorf("failed to open module %s: %w", localPath, err)
+	}
+	defer zf.Close()
+
+	out, err := os.Create(outPath)
+	if err != nil {
+		return fmt.Errorf("failed to create output file: %w", err)
+	}
+	defer out.Close()
+
+	sr := io.NewSectionReader(zf, 0, int64(zf.UncompressedSize()))
+	if _, err := io.Copy(out, sr); err != nil {
+		return fmt.Errorf("failed to unpack module: %w", err)
+	}
+	return nil
+}
+
+func TestExtractInterpreterBounds(t *testing.T) {
 	for _, tc := range interpreterBoundsCases {
 		t.Run(tc.name, func(t *testing.T) {
-			id, err := modulestore.IDFromString(tc.ref)
-			require.NoError(t, err)
-
 			target := filepath.Join(t.TempDir(), "luajit")
-			if err := store.UnpackModuleToPath(id, target); err != nil {
+			if err := unpackCachedModule(tc.ref, target); err != nil {
 				// Deliberately not a t.Skip: this module lives only in parca's GCS
 				// bucket, and the missing-fixture failure is what will remind us to
 				// upload it to the upstream module store when the fix is upstreamed.
@@ -108,8 +182,8 @@ func TestExtractInterpreterBounds(t *testing.T) {
 					"This fixture is not in the upstream module store, only in parca's GCS "+
 					"bucket, which needs %s=parca-coredump-artifacts (currently %q). "+
 					"Upload it upstream and delete this note rather than skipping the test.",
-					tc.name, tc.ref, err, cloudstore.GCSBucketEnvVar,
-					os.Getenv(cloudstore.GCSBucketEnvVar))
+					tc.name, tc.ref, err, gcsBucketEnvVar,
+					os.Getenv(gcsBucketEnvVar))
 			}
 
 			ef, err := pfelf.Open(target)

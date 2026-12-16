@@ -4,7 +4,7 @@
 #include "bpfdefs.h"
 #include "tracemgmt.h"
 #include "types.h"
-#include "usdt_args.h"
+#include <usdt_args.h>
 
 // Test results map to communicate success/failure to userspace
 struct usdt_test_results_t {

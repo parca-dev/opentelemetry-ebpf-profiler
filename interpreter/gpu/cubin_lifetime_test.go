@@ -204,7 +204,7 @@ func TestPendingPCSampleSurvivesUnload(t *testing.T) {
 	sweepUnloadedCubins(time.Now())
 
 	trace := &libpf.Trace{}
-	trace.Frames.Append(&libpf.Frame{Type: libpf.CUDAKernelFrame, AddressOrLineno: 77})
+	trace.Frames.Append(&libpf.Frame{Type: libpf.CUDAFrame, AddressOrLineno: 77})
 	InterceptTrace(trace, &samples.TraceEventMeta{PID: pid, ProfileType: ProfileTypeCuda,
 		Timestamp: libpf.UnixTime64(time.Now().UnixNano())})
 	require.Eventually(t, func() bool { return rep.count() == 1 }, 5*time.Second,
