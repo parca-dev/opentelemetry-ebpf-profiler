@@ -3,6 +3,7 @@ package gpu // import "go.opentelemetry.io/ebpf-profiler/interpreter/gpu"
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"os"
 	"strconv"
 	"strings"
@@ -995,8 +996,6 @@ func (f *gpuTraceFixer) prepTrace(trace *libpf.Trace, meta *samples.TraceEventMe
 		// Graphs can have many kernels with same correlation ID.
 		// Copy Trace (Frames differ per kernel, Hash differs) and Meta (ContextValues differ)
 		// since the original stays in the map for future timing events.
-		// CustomLabels are NOT copied: all events for the same correlation ID share
-		// identical cuda_device/cuda_stream/cuda_graph values.
 		traceCopy := *trace
 		traceCopy.Frames = make(libpf.Frames, len(trace.Frames))
 		copy(traceCopy.Frames, trace.Frames)
@@ -1006,9 +1005,13 @@ func (f *gpuTraceFixer) prepTrace(trace *libpf.Trace, meta *samples.TraceEventMe
 	}
 
 	out.Meta.ContextValues = []uint64{ev.End - ev.Start}
-	if out.Trace.CustomLabels == nil {
-		out.Trace.CustomLabels = make(map[libpf.String]libpf.String)
-	}
+	// Write the CUDA labels into a new map rather than the trace's own. The
+	// kernels of one graph launch share the stored trace, and each output can
+	// be reported on another goroutine while the next one is prepared, so a
+	// shared map would be read and written at the same time.
+	labels := make(map[libpf.String]libpf.String, len(out.Trace.CustomLabels)+3)
+	maps.Copy(labels, out.Trace.CustomLabels)
+	out.Trace.CustomLabels = labels
 
 	out.Trace.CustomLabels[cudaDevice] = libpf.Intern(strconv.FormatUint(uint64(ev.Dev), 10))
 	if ev.Stream != 0 {
