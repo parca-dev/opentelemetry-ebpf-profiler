@@ -35,7 +35,7 @@ const (
 	moduleCacheDir  = "../../tools/coredump/modulecache"
 	gcsBucketEnvVar = "COREDUMP_GCS_BUCKET"
 	// publicReadURL mirrors tools/coredump/cloudstore.PublicReadURL(); keep them in sync.
-	publicReadURL   = "https://axtwf1hkrwcy.objectstorage.us-sanjose-1.oci.customer-oci.com/p/sm-wftyyzHJkBghWeexmK1o5ArimNwZC-5eBej5Lx4e46sLVHtO_y7Zf7FZgoIu_/n/axtwf1hkrwcy/b/ebpf-profiling-coredumps/o/"
+	publicReadURL = "https://axtwf1hkrwcy.objectstorage.us-sanjose-1.oci.customer-oci.com/p/sm-wftyyzHJkBghWeexmK1o5ArimNwZC-5eBej5Lx4e46sLVHtO_y7Zf7FZgoIu_/n/axtwf1hkrwcy/b/ebpf-profiling-coredumps/o/"
 )
 
 // The interpreter-bounds cases deliberately use the same /usr/bin/luajit binaries

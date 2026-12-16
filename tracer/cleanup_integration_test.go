@@ -130,7 +130,7 @@ func TestInitializeMapsAndProgramsCleansUpOnFailure(t *testing.T) {
 	// collector may release them at any point, so only require that the failed
 	// initialization did not add to the count.
 	before := countBPFObjects(t)
-	ebpfMaps, ebpfProgs, _, err := initializeMapsAndPrograms(kmod, cfg,
+	ebpfMaps, ebpfProgs, _, _, err := initializeMapsAndPrograms(kmod, cfg,
 		&pm.OriginRegistry{}, &SysConfigVars{})
 	require.ErrorContains(t, err, "failed to load unwinder eBPF programs")
 	require.Nil(t, ebpfMaps)
