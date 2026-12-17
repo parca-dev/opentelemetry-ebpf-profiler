@@ -255,6 +255,26 @@ func (pm *ProcessManager) Close() {
 		close(pm.traceOps)
 	}
 	pm.workersWG.Wait()
+	pm.releaseInterpreters()
+}
+
+// releaseInterpreters detaches every interpreter instance and probe attacher
+// and unloads all interpreter data. Some of these own kernel objects that are
+// not scoped to this process manager (e.g. a uprobe_multi link shared by all
+// processes mapping a library) and would otherwise outlive it until GC.
+func (pm *ProcessManager) releaseInterpreters() {
+	pm.mu.Lock()
+	for pid := range pm.interpreters {
+		pm.processRemovedInterpreters(pid, libpf.Set[util.OnDiskFileIdentifier]{})
+	}
+	for pid, attachers := range pm.attachedProbes {
+		for a := range attachers {
+			a.Detach(pid)
+		}
+		delete(pm.attachedProbes, pid)
+	}
+	pm.mu.Unlock()
+	pm.eim.UnloadAll()
 }
 
 func (pm *ProcessManager) symbolizeFrame(pid libpf.PID, data []uint64, frames *libpf.Frames, mapping libpf.FrameMapping) error {
