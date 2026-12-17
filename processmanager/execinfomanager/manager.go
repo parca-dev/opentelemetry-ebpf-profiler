@@ -292,6 +292,21 @@ func (mgr *ExecutableInfoManager) CleanupUnused(age time.Duration) error {
 	return nil
 }
 
+// UnloadAll releases the interpreter data of every tracked executable,
+// regardless of its reference count. It is meant for shutdown; the manager
+// must not be used to load interpreter data afterwards.
+func (mgr *ExecutableInfoManager) UnloadAll() {
+	state := mgr.state.WLock()
+	defer mgr.state.WUnlock(&state)
+
+	for _, info := range state.executables {
+		if info.Data != nil {
+			info.Data.Unload(state.ebpf)
+			info.Data = nil
+		}
+	}
+}
+
 // NumInterpreterLoaders returns the number of interpreter loaders that are enabled.
 func (mgr *ExecutableInfoManager) NumInterpreterLoaders() int {
 	state := mgr.state.RLock()
