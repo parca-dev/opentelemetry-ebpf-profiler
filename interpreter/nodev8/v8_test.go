@@ -5,6 +5,7 @@ package nodev8 // import "go.opentelemetry.io/ebpf-profiler/interpreter/nodev8"
 
 import (
 	"bytes"
+	"debug/elf"
 	"encoding/binary"
 	"testing"
 
@@ -12,8 +13,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"go.opentelemetry.io/ebpf-profiler/interpreter"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
+	"go.opentelemetry.io/ebpf-profiler/libpf/pfelf"
 	"go.opentelemetry.io/ebpf-profiler/remotememory"
+	"go.opentelemetry.io/ebpf-profiler/util"
 )
 
 func TestRegexs(t *testing.T) {
@@ -145,4 +149,66 @@ func TestReadFixedTableSizeLimit(t *testing.T) {
 
 	_, err := i.readFixedTable(0, 8, 0)
 	require.Error(t, err)
+}
+
+func TestCompressedFixedTable(t *testing.T) {
+	i := newTestV8Instance()
+	i.d.vmStructs.Fixed.TaggedSize = 4
+	i.d.vmStructs.FixedArrayBase.Length = 4
+	i.d.vmStructs.FixedArray.Data = 8
+	buf := make([]byte, 16)
+	binary.LittleEndian.PutUint32(buf[4:], 2<<1)
+	binary.LittleEndian.PutUint32(buf[8:], 0x104|HeapObjectTag)
+	binary.LittleEndian.PutUint32(buf[12:], 42<<1)
+	i.rm = remotememory.RemoteMemory{ReaderAt: bytes.NewReader(buf)}
+	data, err := i.readFixedTable(0, 4, 0)
+	require.NoError(t, err)
+	// The first field points into the containing object's cage. The Smi in
+	// the adjacent field must not contribute any address bits.
+	assert.Equal(t, libpf.Address(0x123400000105), i.d.slotPtr(0x123400001000, data, 0))
+	assert.Equal(t, uint32(42), i.d.decodeSMI(i.d.slot(data, 1)))
+}
+
+func TestEmbeddedBuiltinRange(t *testing.T) {
+	// Model a linked image with no adjacent snapshot function. The size
+	// symbol points at a uint32 preceding the code in the executable segment.
+	var image bytes.Buffer
+	hdr := elf.Header64{Ident: [elf.EI_NIDENT]byte{0x7f, 'E', 'L', 'F', 2, 1, 1}, Phoff: 64, Phnum: 1}
+	segment := elf.Prog64{Type: uint32(elf.PT_LOAD), Flags: uint32(elf.PF_R | elf.PF_X), Off: 120, Vaddr: 0x1000, Filesz: 20, Memsz: 20}
+	require.NoError(t, binary.Write(&image, binary.LittleEndian, hdr))
+	require.NoError(t, binary.Write(&image, binary.LittleEndian, segment))
+	require.NoError(t, binary.Write(&image, binary.LittleEndian, [5]uint32{16}))
+	ef, err := pfelf.NewFile(bytes.NewReader(image.Bytes()), 0, false)
+	require.NoError(t, err)
+	defer ef.Close()
+	syms := relevantSymbols{EmbeddedCode: &libpf.Symbol{Address: 0x1004}, EmbeddedCodeSize: &libpf.Symbol{Address: 0x1000}}
+	assert.Equal(t, util.Range{Start: 0x1004, End: 0x1014}, locateSnapshotArea(nil, ef, syms))
+	syms.EmbeddedCode.Address += 4
+	assert.Equal(t, util.Range{}, locateSnapshotArea(nil, ef, syms))
+}
+
+func TestCompressedScopeInfo(t *testing.T) {
+	i := newTestV8Instance()
+	i.d.version = v8Ver(14, 6, 202)
+	vms := &i.d.vmStructs
+	vms.Fixed.TaggedSize = 4
+	vms.ScopeInfo.HeapObject = true
+	vms.ScopeInfoIndex.FirstVars = 5
+	vms.ScopeInfoIndex.NContextLocals = 2
+	mem := make([]byte, 256)
+	// Five 4-byte slots follow the map. The next slot holds the name.
+	binary.LittleEndian.PutUint32(mem[16:], 11<<1)
+	binary.LittleEndian.PutUint32(mem[20:], 30<<1)
+	binary.LittleEndian.PutUint32(mem[24:], 0x84|HeapObjectTag)
+	binary.LittleEndian.PutUint32(mem[28:], 12<<1)
+	binary.LittleEndian.PutUint32(mem[0x84:], 0xc0|HeapObjectTag)
+	binary.LittleEndian.PutUint32(mem[0x88:], 3)
+	copy(mem[0x8c:], "fib")
+	putUint16(mem, 0xc4, vms.Fixed.OneByteStringTag)
+	instance, err := i.d.Attach(&interpreter.EbpfHandlerStubs{}, 1, 0, remotememory.RemoteMemory{ReaderAt: bytes.NewReader(mem)})
+	require.NoError(t, err)
+	name, start, end := instance.(*v8Instance).analyzeScopeInfo(0)
+	assert.Equal(t, "fib", name.String())
+	assert.Equal(t, 11, start)
+	assert.Equal(t, 30, end)
 }

@@ -605,6 +605,7 @@ typedef struct V8ProcInfo {
   u32 cped_offset;
   u32 wrapped_object_offset;
   u32 js_dispatch_table_offset;
+  TLSVarInfo current_isolate;
   // Introspection data
   u16 type_JSFunction_first, type_JSFunction_last, type_Code, type_SharedFunctionInfo;
   u8 off_HeapObject_map, off_Map_instancetype, off_JSFunction_code, off_JSFunction_shared;
@@ -613,6 +614,7 @@ typedef struct V8ProcInfo {
   u8 fp_marker, fp_function, fp_bytecode_offset;
   u8 codekind_shift, codekind_mask, codekind_baseline;
   u8 leaptiering;
+  bool compressed;
 } V8ProcInfo;
 
 // BEAMProcInfo is a container for the data needed to build a stack trace for a BEAM process.

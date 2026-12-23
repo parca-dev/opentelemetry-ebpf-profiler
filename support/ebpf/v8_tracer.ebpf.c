@@ -11,6 +11,7 @@
 #include "v8_tracer.h"
 #include "bpfdefs.h"
 #include "tracemgmt.h"
+#include "tsd.h"
 #include "types.h"
 
 // The number of V8 frames to unwind per frame-unwinding eBPF program.
@@ -67,8 +68,16 @@ static EBPF_INLINE uintptr_t v8_verify_pointer(uintptr_t maybe_pointer)
 }
 
 // Read and verify a V8 tagged pointer from given memory location.
-static EBPF_INLINE uintptr_t v8_read_object_ptr(uintptr_t addr)
+static EBPF_INLINE uintptr_t v8_read_object_ptr(V8ProcInfo *vi, uintptr_t addr)
 {
+  if (vi->compressed) {
+    u32 low;
+    if (bpf_probe_read_user(&low, sizeof(low), (void *)addr)) {
+      return 0;
+    }
+    // The object containing the field is in the same 4 GiB heap cage.
+    return v8_verify_pointer((addr & ~0xffffffffUL) | low);
+  }
   uintptr_t maybe_pointer;
   if (bpf_probe_read_user(&maybe_pointer, sizeof(maybe_pointer), (void *)addr)) {
     return 0;
@@ -77,14 +86,14 @@ static EBPF_INLINE uintptr_t v8_read_object_ptr(uintptr_t addr)
 }
 
 // Verify and parse a V8 SMI  ("SMall Integer") value.
-// On 64-bit systems: SMI is the upper 32-bits of a 64-bit word, and the lowest bit is the tag.
-// Returns the SMI value, or def_value in case of errors.
-static EBPF_INLINE uintptr_t v8_parse_smi(uintptr_t maybe_smi, uintptr_t def_value)
+// Stack slots stay 64-bit, but compressed Smis use only their low word.
+// Returns the SMI value, or zero for an invalid tag.
+static EBPF_INLINE uintptr_t v8_parse_smi(V8ProcInfo *vi, uintptr_t maybe_smi)
 {
   if ((maybe_smi & V8_SmiTagMask) != V8_SmiTag) {
-    return def_value;
+    return 0;
   }
-  return maybe_smi >> V8_SmiValueShift;
+  return vi->compressed ? (u32)maybe_smi >> V8_SmiTagShift : maybe_smi >> V8_SmiValueShift;
 }
 
 // Read the type tag of a Heap Object at given memory location.
@@ -94,7 +103,7 @@ static EBPF_INLINE u16 v8_read_object_type(V8ProcInfo *vi, uintptr_t addr)
   if (!addr) {
     return 0;
   }
-  uintptr_t map = v8_read_object_ptr(addr + vi->off_HeapObject_map);
+  uintptr_t map = v8_read_object_ptr(vi, addr + vi->off_HeapObject_map);
   u16 type;
   if (!map || bpf_probe_read_user(&type, sizeof(type), (void *)(map + vi->off_Map_instancetype))) {
     return 0;
@@ -104,7 +113,7 @@ static EBPF_INLINE u16 v8_read_object_type(V8ProcInfo *vi, uintptr_t addr)
 
 // Unwind one V8 frame
 static EBPF_INLINE ErrorCode
-unwind_one_v8_frame(PerCPURecord *record, V8ProcInfo *vi, u64 isolate_group, bool top)
+unwind_one_v8_frame(PerCPURecord *record, V8ProcInfo *vi, u64 table_owner, bool top)
 {
   UnwindState *state = &record->state;
   Trace *trace       = &record->trace;
@@ -179,7 +188,7 @@ unwind_one_v8_frame(PerCPURecord *record, V8ProcInfo *vi, u64 isolate_group, boo
   }
 
   // Read the SFI to identify the function.
-  sfi = v8_read_object_ptr(jsfunc + vi->off_JSFunction_shared);
+  sfi = v8_read_object_ptr(vi, jsfunc + vi->off_JSFunction_shared);
   if (v8_read_object_type(vi, sfi) != vi->type_SharedFunctionInfo) {
     DEBUG_PRINT("v8:  -> no SharedFunctionInfo");
     increment_metric(metricID_UnwindV8ErrBadJSFunc);
@@ -192,10 +201,10 @@ unwind_one_v8_frame(PerCPURecord *record, V8ProcInfo *vi, u64 isolate_group, boo
   if (vi->leaptiering) {
     // Under leaptiering the JSFunction no longer stores a Code pointer. Instead it
     // holds a 32-bit JSDispatchHandle (at the same offset the Code pointer used to
-    // occupy) that indexes the per-IsolateGroup JSDispatchTable, whose entry encodes
+    // occupy) that indexes the JSDispatchTable, whose entry encodes
     // the current Code pointer.
-    if (!isolate_group) {
-      DEBUG_PRINT("v8: leaptiering: default isolate group not initialized");
+    if (!table_owner) {
+      DEBUG_PRINT("v8: leaptiering: dispatch table owner not initialized");
       increment_metric(metricID_UnwindV8ErrBadCode);
       goto frame_done;
     }
@@ -209,15 +218,13 @@ unwind_one_v8_frame(PerCPURecord *record, V8ProcInfo *vi, u64 isolate_group, boo
     }
 
     // The JSDispatchTable base pointer (SegmentedTable::base_) is the first field of
-    // the js_dispatch_table_ member embedded in the IsolateGroup.
+    // the js_dispatch_table_ member embedded in the isolate or group.
     uintptr_t table_base = 0;
     if (bpf_probe_read_user(
-          &table_base,
-          sizeof(table_base),
-          (void *)(isolate_group + vi->js_dispatch_table_offset))) {
+          &table_base, sizeof(table_base), (void *)(table_owner + vi->js_dispatch_table_offset))) {
       DEBUG_PRINT(
-        "v8: leaptiering: failed to read dispatch table base, isolate group = %lx, offset = %x",
-        isolate_group,
+        "v8: leaptiering: failed to read dispatch table base, table owner = %lx, offset = %x",
+        table_owner,
         vi->js_dispatch_table_offset);
       increment_metric(metricID_UnwindV8ErrBadCode);
       goto frame_done;
@@ -248,7 +255,7 @@ unwind_one_v8_frame(PerCPURecord *record, V8ProcInfo *vi, u64 isolate_group, boo
       "v8: leaptiering: handle = %x, entry = %lx, code = %lx", dispatch_handle, entry, code);
   } else {
     // Try to determine the Code object from JSFunction.
-    code = v8_read_object_ptr(jsfunc + vi->off_JSFunction_code);
+    code = v8_read_object_ptr(vi, jsfunc + vi->off_JSFunction_code);
   }
   u16 code_type = v8_read_object_type(vi, code);
   if (code_type != vi->type_Code) {
@@ -284,7 +291,7 @@ unwind_one_v8_frame(PerCPURecord *record, V8ProcInfo *vi, u64 isolate_group, boo
   // baseline, maglev, and turbofan), and then test whether the bytecode offset
   // slot holds a SMI -- which it does only for interpreted frames.
   if (code_kind < vi->codekind_baseline) {
-    delta_or_marker = v8_parse_smi(fp_bytecode_offset, 0);
+    delta_or_marker = v8_parse_smi(vi, fp_bytecode_offset);
     if (delta_or_marker != 0) {
       DEBUG_PRINT("v8:  -> interpreted, bytecode_delta %lx", delta_or_marker);
       frame_type = V8_FRAME_TYPE_BYTECODE;
@@ -412,20 +419,26 @@ static EBPF_INLINE int unwind_v8(struct pt_regs *ctx)
 
   unwinder_analyze_frame_pointer(&record->state);
 
-  // IsolateGroup::default_isolate_group_ is set in V8::Initialize(), so read it
-  // here instead of at attach time. It is zero until V8 has been initialized.
-  u64 isolate_group = 0;
-  if (
-    vi->leaptiering &&
-    bpf_probe_read_user(
-      &isolate_group, sizeof(isolate_group), (void *)vi->default_isolate_group_addr)) {
-    isolate_group = 0;
+  // Node 26 stores the dispatch table on the current thread's isolate.
+  // Older versions initialize the default group after process startup.
+  void *owner = NULL;
+  if (vi->leaptiering) {
+    if (tls_var_valid(&vi->current_isolate)) {
+      void *tp;
+      if (!tsd_get_base(&tp) && tls_read_var(&vi->current_isolate, tp, &owner) != TLS_READ_OK) {
+        owner = NULL;
+      }
+    } else if (vi->default_isolate_group_addr) {
+      if (bpf_probe_read_user(&owner, sizeof(owner), (void *)vi->default_isolate_group_addr)) {
+        owner = NULL;
+      }
+    }
   }
 
   for (u64 i = 0; i < V8_FRAMES_PER_PROGRAM; i++) {
     unwinder = PROG_UNWIND_STOP;
 
-    error = unwind_one_v8_frame(record, vi, isolate_group, i == 0);
+    error = unwind_one_v8_frame(record, vi, (u64)owner, i == 0);
     if (error) {
       break;
     }

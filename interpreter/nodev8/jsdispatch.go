@@ -19,6 +19,9 @@ import (
 
 func findJsDispatchTableOffset(ef *pfelf.File, syms relevantSymbols) (uint64, error) {
 	sym := syms.JSDispatchTableAddress
+	if syms.IsolateDispatchTable != nil {
+		sym = syms.IsolateDispatchTable
+	}
 	if sym == nil {
 		return 0, errors.New("js_dispatch_table_address not found; can't analyze it to find js_dispatch_table_ offset")
 	}
@@ -30,16 +33,17 @@ func findJsDispatchTableOffset(ef *pfelf.File, syms relevantSymbols) (uint64, er
 		return 0, fmt.Errorf("failed to read js_dispatch_table_address code: %w", err)
 	}
 
-	return decodeJsDispatchTableOffset(ef.Machine, code, uint64(sym.Address))
+	return decodeJsDispatchTableOffset(ef.Machine, code, uint64(sym.Address), syms.IsolateDispatchTable != nil)
 }
 
 // decodeJsDispatchTableOffset runs js_dispatch_table_address(), whose code
-// starts at addr, up to its first `ret`, and returns the offset in
-// IsolateGroup that the return value was loaded from.
-func decodeJsDispatchTableOffset(machine elf.Machine, code []byte, addr uint64) (uint64, error) {
-	var retval expression.Expression
+// starts at addr, up to its first `ret`, and returns the offset in the
+// isolate or isolate group that the return value was loaded from.
+func decodeJsDispatchTableOffset(machine elf.Machine, code []byte, addr uint64, perIsolate bool) (uint64, error) {
+	var retval, arg expression.Expression
 	switch machine {
 	case elf.EM_AARCH64:
+		arg = expression.Named(arm.X0.String())
 		it := arm.NewInterpreterWithCodeAt(code, expression.Imm(addr))
 		_, err := it.LoopWithBreak(func(i arm64asm.Inst) bool {
 			return i.Op == arm64asm.RET
@@ -49,6 +53,7 @@ func decodeJsDispatchTableOffset(machine elf.Machine, code []byte, addr uint64) 
 		}
 		retval = it.Regs.Get(arm.X0)
 	case elf.EM_X86_64:
+		arg = expression.Named(amd.RDI.String())
 		it := amd.NewInterpreterWithCodeAt(code, expression.Imm(addr))
 		_, err := it.LoopWithBreak(func(i x86asm.Inst) bool {
 			return i.Op == x86asm.RET
@@ -60,10 +65,16 @@ func decodeJsDispatchTableOffset(machine elf.Machine, code []byte, addr uint64) 
 	default:
 		return 0, fmt.Errorf("unsupported arch %s", machine.String())
 	}
+	offset := expression.NewImmediateCapture("offset")
+	if perIsolate {
+		if retval.Match(expression.Mem8(expression.Add(arg, offset))) {
+			return offset.CapturedValue(), nil
+		}
+		return 0, errors.New("failed to find isolate js_dispatch_table_ field offset")
+	}
 	// The IsolateGroup pointer is loaded either directly from
 	// default_isolate_group_ or through its GOT entry.
 	slot := expression.NewImmediateCapture("slot")
-	offset := expression.NewImmediateCapture("offset")
 	group := expression.Mem8(slot)
 	if retval.Match(expression.Mem8(expression.Add(group, offset))) ||
 		retval.Match(expression.Mem8(expression.Add(expression.Mem8(group), offset))) {
