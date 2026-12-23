@@ -47,10 +47,6 @@ func (is *InstanceStubs) GetAndResetMetrics() ([]metrics.Metric, error) {
 	return []metrics.Metric{}, nil
 }
 
-func (is *InstanceStubs) ReleaseResources() error {
-	return nil
-}
-
 type EbpfHandlerStubs struct{}
 
 func (m *EbpfHandlerStubs) UpdatePidInterpreterMapping(_ libpf.PID,
