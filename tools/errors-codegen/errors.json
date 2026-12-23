@@ -220,6 +220,7 @@
     "description": "Native: Unable to find the code section in the stack delta page info map"
   },
   {
+    "obsolete": true,
     "id": 4001,
     "name": "native_lookup_stack_delta_outer_map",
     "description": "Native: Unable to look up the outer stack delta map (invalid map ID)"
@@ -294,7 +295,7 @@
   {
     "id": 4015,
     "name": "native_bad_unwind_info_index",
-    "description": "Native: Encountered an invalid unwind_info_array index"
+    "description": "Native: Encountered an invalid stack delta rule index"
   },
   {
     "id": 4016,

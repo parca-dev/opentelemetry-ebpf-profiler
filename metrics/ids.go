@@ -122,9 +122,6 @@ const (
 	// Number of times that a lookup of a inner map for stack deltas failed
 	IDUnwindNativeErrLookupStackDeltaInnerMap = 70
 
-	// Number of times that a lookup of the outer map for stack deltas failed
-	IDUnwindNativeErrLookupStackDeltaOuterMap = 71
-
 	// Number of times the bpf helper failed to get the current comm of the task
 	IDErrBPFCurrentComm = 75
 
@@ -262,9 +259,6 @@ const (
 
 	// Number of failures to unwind because return address was not found with heuristic
 	IDUnwindHotspotErrInvalidRA = 130
-
-	// Current size of the unwind info array
-	IDUnwindInfoArraySize = 133
 
 	// Number of attempted V8 unwinds
 	IDUnwindV8Attempts = 136
@@ -422,9 +416,6 @@ const (
 	// Number of times frame unwinding failed because of LR == 0
 	IDUnwindNativeLr0 = 194
 
-	// Number of times updating an element in unwindInfoArray failed
-	IDUnwindInfoArrayUpdate = 195
-
 	// Number of times updating an element in exeIDToStackDeltas failed
 	IDExeIDToStackDeltasUpdate = 196
 
@@ -536,7 +527,7 @@ const (
 	// Number of times we didn't find an entry for this process in the V8 process info array
 	IDUnwindV8ErrNoProcInfo = 249
 
-	// Number of times an unwind_info_array index was invalid
+	// Number of times a stack delta rule index was invalid
 	IDUnwindNativeErrBadUnwindInfoIndex = 250
 
 	// Number of times batch updating elements in exeIDToStackDeltas failed
@@ -701,75 +692,81 @@ const (
 	// Number of times updating an element in usdt_specs failed
 	IDUSDTSpecsUpdate = 313
 
-	// Number of times updating an element in exeIDToStackDeltaMeta failed
-	IDExeIDToStackDeltaMetaUpdate = 314
-
-	// Number of times deleting an element from exeIDToStackDeltaMeta failed
-	IDExeIDToStackDeltaMetaDelete = 315
-
-	// Memory of the per-executable stack delta inner arrays (2^bucket elements x sizeof(StackDeltaPair), summed over loaded executables). Array maps are fully allocated on creation; kernel object overhead is not included
+	// Memory of the per-executable stack delta inner arrays (numEntries x sizeof(StackDeltaPair), summed over loaded executables). Kernel object overhead is not included
 	IDStackDeltaInnerBytes = 316
 
 	// Number of probe events dropped because the per-CPU record was already in use by an in-flight unwind of another probe on the same CPU
 	IDNestedEventDrop = 317
 
+	// Number of failures to read V8 heap objects on the Node.js thread context walk
+	IDUnwindThreadContextNodeErrRead = 318
+
+	// Number of Node.js thread context walks stopped at an inconsistent V8 object. A low rate is expected from races with V8 updating or moving the objects. A sustained rate indicates a V8 layout mismatch
+	IDUnwindThreadContextNodeErrInvalid = 319
+
+	// Number of ELF files rejected for defining more than one thread context export
+	IDThreadContextExportAmbiguous = 320
+
+	// Number of thread context attaches replacing the export of another ELF file in the same process, whether or not of the same name
+	IDThreadContextExportConflict = 321
+
 	// Number of successes adding native custom labels
-	IDUnwindNativeCustomLabelsAddSuccesses = 318
+	IDUnwindNativeCustomLabelsAddSuccesses = 322
 
 	// Number of attempts to read Node.js custom labels
-	IDUnwindNodeCustomLabelsAttempts = 319
+	IDUnwindNodeCustomLabelsAttempts = 323
 
 	// Number of successful reads of Node.js custom labels
-	IDUnwindNodeCustomLabelsSuccesses = 320
+	IDUnwindNodeCustomLabelsSuccesses = 324
 
 	// Number of failed attempts to read Node.js custom labels
-	IDUnwindNodeCustomLabelsFailures = 321
+	IDUnwindNodeCustomLabelsFailures = 325
 
 	// Number of GPU timing events waiting for matching traces
-	IDCudaTimesAwaitingTraces = 323
+	IDCudaTimesAwaitingTraces = 327
 
 	// Number of GPU traces waiting for matching timing events
-	IDCudaTracesAwaitingTimes = 324
+	IDCudaTracesAwaitingTimes = 328
 
 	// Number of GPU timing entries cleared due to threshold
-	IDCudaTimesCleared = 325
+	IDCudaTimesCleared = 329
 
 	// Number of GPU trace entries cleared due to threshold
-	IDCudaTracesCleared = 326
+	IDCudaTracesCleared = 330
 
 	// Number of failures to read LuaJIT context pointer
-	IDUnwindLuaJITErrNoContext = 327
+	IDUnwindLuaJITErrNoContext = 331
 
 	// Number of failures in context pointer validity check
-	IDUnwindLuaJITErrLMismatch = 328
+	IDUnwindLuaJITErrLMismatch = 332
 
 	// Number of pending PC sample events dropped at retention-window eviction (correlation trace never arrived)
-	IDCudaPendingPCSamplesEvicted = 329
+	IDCudaPendingPCSamplesEvicted = 333
 
 	// Number of failures to get TSD base for native custom labels
-	IDUnwindNativeCustomLabelsErrReadTsdBase = 330
+	IDUnwindNativeCustomLabelsErrReadTsdBase = 334
 
 	// Number of failures to read native custom labels thread-local object
-	IDUnwindNativeCustomLabelsErrReadData = 331
+	IDUnwindNativeCustomLabelsErrReadData = 335
 
 	// Number of failures to read native custom labels key buffer
-	IDUnwindNativeCustomLabelsErrReadKey = 332
+	IDUnwindNativeCustomLabelsErrReadKey = 336
 
 	// Number of failures to read native custom labels value buffer
-	IDUnwindNativeCustomLabelsErrReadValue = 333
+	IDUnwindNativeCustomLabelsErrReadValue = 337
 
 	// Number of successful reads of native custom labels
-	IDUnwindNativeCustomLabelsReadSuccesses = 334
+	IDUnwindNativeCustomLabelsReadSuccesses = 338
 
 	// Total number of failures to add native custom labels
-	IDUnwindNativeCustomLabelsAddErrors = 335
+	IDUnwindNativeCustomLabelsAddErrors = 339
 
 	// Number of cupti_events ringbuf reserve failures (GPU events dropped)
-	IDCUPTIEventsRingbufFull = 336
+	IDCUPTIEventsRingbufFull = 340
 
 	// Number of failed reads of a CUDA kernel name from process memory (name reported empty)
-	IDCudaKernelNameReadErrors = 337
+	IDCudaKernelNameReadErrors = 341
 
 	// max number of ID values, keep this as *last entry*
-	IDMax = 338
+	IDMax = 342
 )

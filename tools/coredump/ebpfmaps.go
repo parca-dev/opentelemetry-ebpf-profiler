@@ -16,7 +16,6 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/libpf/pfunsafe"
 	"go.opentelemetry.io/ebpf-profiler/lpm"
 	"go.opentelemetry.io/ebpf-profiler/metrics"
-	sdtypes "go.opentelemetry.io/ebpf-profiler/nativeunwind/stackdeltatypes"
 	pmebpf "go.opentelemetry.io/ebpf-profiler/processmanager/ebpfapi"
 	"go.opentelemetry.io/ebpf-profiler/support"
 	"go.opentelemetry.io/ebpf-profiler/util"
@@ -161,76 +160,40 @@ func (emc *ebpfMapsCoredump) DeletePidInterpreterMapping(pid libpf.PID,
 }
 
 // Stack delta management
-func (emc *ebpfMapsCoredump) UpdateUnwindInfo(index uint16, info sdtypes.UnwindInfo) error {
-	if index >= support.UnwindInfoMaxEntries {
-		return fmt.Errorf("unwind info array full (%d/%d items)",
-			index, support.UnwindInfoMaxEntries)
-	}
-
-	cmd := (*support.UnwindInfo)(unsafe.Add(emc.ctx.unwindInfoArray,
-		uintptr(index)*C.sizeof_UnwindInfo))
-	*cmd = info
-	return nil
-}
-
-// Stack delta management
 func (emc *ebpfMapsCoredump) UpdateExeIDToStackDeltas(fileID host.FileID,
 	deltaArrays []pmebpf.StackDelta, pageDescs []pmebpf.StackDeltaPageDesc,
-	firstPage uint64,
-) (uint16, error) {
-	ctx := emc.ctx
-	entSize := int(C.sizeof_StackDeltaPair)
-	numPairs := (len(deltaArrays) + 1) / 2
-	deltas := C.malloc(C.size_t((len(pageDescs) + numPairs) * entSize))
-	// The page descriptors precede the stack delta pairs.
-	for index, desc := range pageDescs {
-		entry := (*C.StackDeltaPageDesc)(unsafe.Add(deltas, uintptr(index*entSize)))
-		*entry = C.StackDeltaPageDesc{
-			firstPair:    C.u32(desc.FirstPair),
-			numPairs:     C.u16(desc.NumPairs),
-			fallbackInfo: C.u16(desc.FallbackInfo),
-		}
+	rules []pmebpf.StackDeltaRule, firstPage uint64,
+) (uint32, error) {
+	// See the stack delta map layout in support/ebpf/types.h.
+	meta := support.StackDeltaMeta{
+		FirstPage: uint32(firstPage),
+		NumPages:  uint32(len(pageDescs)),
 	}
-	base := len(pageDescs)
-	for index, delta := range deltaArrays {
-		pair := (*C.StackDeltaPair)(unsafe.Add(deltas, uintptr((base+index/2)*entSize)))
-		if index%2 == 0 {
-			pair.first = C.StackDelta{
-				addrLow:    C.u16(delta.AddrLow),
-				unwindInfo: C.u16(delta.UnwindInfo),
-			}
-		} else {
-			pair.second = C.StackDelta{
-				addrLow:    C.u16(delta.AddrLow),
-				unwindInfo: C.u16(delta.UnwindInfo),
-			}
-		}
+	numEntries := 1 + len(pageDescs) + len(rules) + (len(deltaArrays)+1)/2
+	deltas := C.calloc(C.size_t(numEntries), C.sizeof_StackDeltaPair)
+	buf := unsafe.Slice((*byte)(deltas), numEntries*C.sizeof_StackDeltaPair)
+	parts := [][]byte{pfunsafe.FromPointer(&meta), pfunsafe.FromSlice(pageDescs),
+		pfunsafe.FromSlice(rules), pfunsafe.FromSlice(deltaArrays)}
+	if len(deltaArrays)%2 == 1 {
+		// Pad a final odd delta to a pair.
+		parts = append(parts, pfunsafe.FromSlice(deltaArrays[len(deltaArrays)-1:]))
 	}
-	// The coredump framework has only one map because we don't have the kernel limitation
-	// of requiring fixed size inner maps. Return StackDeltaBucketSmallest as fixed mapID.
-	mapID := uint16(support.StackDeltaBucketSmallest)
-	ctx.exeIDToStackDeltaMaps[C.u64(fileID)] = deltas
-	meta := C.malloc(C.sizeof_StackDeltaMeta)
-	*(*C.StackDeltaMeta)(meta) = C.StackDeltaMeta{
-		firstPage: C.u32(firstPage),
-		numPages:  C.u32(len(pageDescs)),
-		mapID:     C.u32(mapID),
+	for _, part := range parts {
+		buf = buf[copy(buf, part):]
 	}
-	ctx.exeIDToStackDeltaMeta[C.u64(fileID)] = meta
-	return mapID, nil
+	emc.ctx.exeIDToStackDeltaMaps[C.u64(fileID)] = stackDeltaMap{
+		data:       deltas,
+		numEntries: uint32(numEntries),
+	}
+	return uint32(numEntries), nil
 }
 
-func (emc *ebpfMapsCoredump) DeleteExeIDToStackDeltas(fileID host.FileID,
-	_ uint16) error {
+func (emc *ebpfMapsCoredump) DeleteExeIDToStackDeltas(fileID host.FileID) error {
 	ctx := emc.ctx
 	key := C.u64(fileID)
 	if value, ok := ctx.exeIDToStackDeltaMaps[key]; ok {
-		C.free(value)
+		C.free(value.data)
 		delete(ctx.exeIDToStackDeltaMaps, key)
-	}
-	if meta, ok := ctx.exeIDToStackDeltaMeta[key]; ok {
-		C.free(meta)
-		delete(ctx.exeIDToStackDeltaMeta, key)
 	}
 	return nil
 }

@@ -118,9 +118,6 @@ typedef enum ErrorCode {
   // Native: Unable to find the code section in the stack delta page info map
   ERR_NATIVE_LOOKUP_TEXT_SECTION = 4000,
 
-  // Native: Unable to look up the outer stack delta map (invalid map ID)
-  ERR_NATIVE_LOOKUP_STACK_DELTA_OUTER_MAP = 4001,
-
   // Native: Unable to look up the inner stack delta map (unknown text section ID)
   ERR_NATIVE_LOOKUP_STACK_DELTA_INNER_MAP = 4002,
 
@@ -155,7 +152,7 @@ typedef enum ErrorCode {
   // Native: The instruction pointer is too small to be valid
   ERR_NATIVE_SMALL_PC = 4014,
 
-  // Native: Encountered an invalid unwind_info_array index
+  // Native: Encountered an invalid stack delta rule index
   ERR_NATIVE_BAD_UNWIND_INFO_INDEX = 4015,
 
   // Native: Code is running in ARM 32-bit compat mode.

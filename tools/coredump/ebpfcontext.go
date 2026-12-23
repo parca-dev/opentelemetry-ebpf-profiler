@@ -8,7 +8,6 @@ import (
 
 	"go.opentelemetry.io/ebpf-profiler/process"
 	"go.opentelemetry.io/ebpf-profiler/remotememory"
-	"go.opentelemetry.io/ebpf-profiler/support"
 )
 
 /*
@@ -18,6 +17,12 @@ import (
 #include "../../support/ebpf/extmaps.h"
 */
 import "C"
+
+// stackDeltaMap is the equivalent of an inner map of exe_id_to_stack_deltas.
+type stackDeltaMap struct {
+	data       unsafe.Pointer
+	numEntries uint32
+}
 
 // ebpfContext is the context for EBPF code regarding the process it's unwinding.
 type ebpfContext struct {
@@ -35,20 +40,13 @@ type ebpfContext struct {
 	// perCPURecord is the ebpf code PerCPURecord
 	perCPURecord unsafe.Pointer
 
-	// unwindInfoArray is the ebpf map unwind_info_array
-	unwindInfoArray unsafe.Pointer
-
 	// pidToPageMapping is the equivalent ebpf map implemented in Go. Special
 	// support is needed to handle the prefix lookup.
 	pidToPageMapping map[C.PIDPage]unsafe.Pointer
 
-	// exeIDToStackDeltaMeta is the equivalent ebpf map implemented in Go.
-	// Special support is needed to handle the key structure.
-	exeIDToStackDeltaMeta map[C.u64]unsafe.Pointer
-
 	// exeIDToStackDeltaMaps is the equivalent ebpf map implemented in Go.
 	// Implemented separately to handle the nested map, and improve performance.
-	exeIDToStackDeltaMaps map[C.u64]unsafe.Pointer
+	exeIDToStackDeltaMaps map[C.u64]stackDeltaMap
 
 	// maps is the generic ebpf map implementation and implements all the
 	// ebpf maps that do not need special handling (maps defined above)
@@ -82,11 +80,9 @@ func newEBPFContext(pr process.Process, faultAddresses map[uintptr]int) *ebpfCon
 		remoteMemory:          pr.GetRemoteMemory(),
 		PIDandTGID:            C.u64(pid) << 32,
 		pidToPageMapping:      make(map[C.PIDPage]unsafe.Pointer),
-		exeIDToStackDeltaMeta: make(map[C.u64]unsafe.Pointer),
-		exeIDToStackDeltaMaps: make(map[C.u64]unsafe.Pointer),
+		exeIDToStackDeltaMaps: make(map[C.u64]stackDeltaMap),
 		maps:                  make(map[unsafe.Pointer]map[any]unsafe.Pointer),
 		perCPURecord:          C.malloc(C.sizeof_PerCPURecord),
-		unwindInfoArray:       C.malloc(C.sizeof_UnwindInfo * C.ulong(support.UnwindInfoMaxEntries)),
 		faultAddresses:        faultAddresses,
 	}
 	ebpfContextMap[ctx.PIDandTGID] = ctx
@@ -113,19 +109,14 @@ func (ec *ebpfContext) delMap(mapPtr unsafe.Pointer, key any) {
 
 func (ec *ebpfContext) release() {
 	C.free(ec.perCPURecord)
-	C.free(ec.unwindInfoArray)
 
 	for pidPage, pageInfo := range ec.pidToPageMapping {
 		C.free(pageInfo)
 		delete(ec.pidToPageMapping, pidPage)
 	}
-	for fileID, meta := range ec.exeIDToStackDeltaMeta {
-		C.free(meta)
-		delete(ec.exeIDToStackDeltaMeta, fileID)
-	}
 
-	for fileID, stackDeltaMap := range ec.exeIDToStackDeltaMaps {
-		C.free(stackDeltaMap)
+	for fileID, deltas := range ec.exeIDToStackDeltaMaps {
+		C.free(deltas.data)
 		delete(ec.exeIDToStackDeltaMaps, fileID)
 	}
 

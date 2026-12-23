@@ -551,6 +551,4 @@ func (l *luajitInstance) Symbolize(frame libpf.EbpfFrame, frames *libpf.Frames, 
 	default:
 		return fmt.Errorf("unrecognized LuaJIT frame kind: %d", ljkind)
 	}
-
-	return nil
 }

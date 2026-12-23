@@ -52,9 +52,8 @@ const (
 )
 
 const (
-	DeltaCommandFlag = 0x8000
-
-	MergeOpcodeNegative = 0x80
+	DeltaCommandFlag       = 0x8000
+	DeltaIndexExtendedFlag = 0x4000
 )
 
 const (
@@ -66,10 +65,8 @@ const (
 	SysAnalysisReadTask = 0x2
 )
 
-const UnwindInfoMaxEntries = 0x8000
-
 const (
-	MetricIDBeginCumulative = 0x83
+	MetricIDBeginCumulative = 0x84
 )
 
 const (
@@ -109,9 +106,6 @@ const (
 )
 
 const (
-	StackDeltaBucketSmallest = 0x8
-	StackDeltaBucketLargest  = 0x17
-
 	StackDeltaPageBits = 0x10
 	StackDeltaPageMask = 0xffff
 )
@@ -196,12 +190,17 @@ type StackDeltaPair struct {
 type StackDeltaMeta struct {
 	FirstPage uint32
 	NumPages  uint32
-	MapID     uint32
 }
 type StackDeltaPageDesc struct {
 	FirstPair    uint32
 	NumPairs     uint16
 	FallbackInfo uint16
+}
+type StackDeltaRule struct {
+	Param    int32
+	AuxParam int16
+	Flags    uint8
+	Merge    uint8
 }
 type SystemAnalysis struct {
 	Type    uint32
@@ -244,13 +243,14 @@ type Trace struct {
 	Num_frames        uint16
 	Origin            uint16
 }
-type UnwindInfo struct {
-	Flags       uint8
-	BaseReg     uint8
-	AuxBaseReg  uint8
-	MergeOpcode uint8
-	Param       int32
-	AuxParam    int32
+type StackDeltaExtRule struct {
+	Flags      uint8
+	BaseReg    uint8
+	AuxBaseReg uint8
+	Reserved   uint8
+	Param      int32
+	AuxParam   int32
+	Reserved2  uint32
 }
 
 type BEAMProcInfo struct {
@@ -377,7 +377,9 @@ type RubyProcInfo struct {
 	Pad_cgo_0                    [4]byte
 }
 type ThreadContextProcInfo struct {
-	Tls TLSVarInfo
+	Tls       TLSVarInfo
+	Schema    uint8
+	Pad_cgo_0 [3]byte
 }
 type V8ProcInfo struct {
 	Default_isolate_group_addr   uint64
@@ -423,11 +425,17 @@ const (
 	Sizeof_TraceHeader   = 0x370
 	Sizeof_TraceWithData = 0x370 + 0x6320
 	Sizeof_GolangLabel   = 0x50
+	Sizeof_NodeThreadCtx = 0x20
 
 	sizeof_PHPProcInfo           = 0x18
 	sizeof_RubyProcInfo          = 0x40
-	sizeof_ThreadContextProcInfo = 0xc
+	sizeof_ThreadContextProcInfo = 0x10
 	sizeof_GoRuntimeOffsets      = 0x30
+)
+
+const (
+	ThreadCtxSchemaTLSDesc uint8 = 0x0
+	ThreadCtxSchemaNodeJS  uint8 = 0x1
 )
 
 const (
@@ -449,6 +457,12 @@ const (
 	UnwindFlagFrame    uint8 = 0x2
 	UnwindFlagLeafOnly uint8 = 0x4
 	UnwindFlagDerefCfa uint8 = 0x8
+
+	DeltaRuleBaseFP uint8 = 0x1
+	DeltaRuleFrame  uint8 = 0x2
+	DeltaRuleRALR   uint8 = 0x4
+
+	DeltaMergeNegative uint8 = 0x80
 
 	UnwindCommandInvalid      int32 = 0x0
 	UnwindCommandStop         int32 = 0x1
@@ -486,6 +500,17 @@ const (
 	V8DataDeltaMask     = 0xffffffff
 	V8DataCodeKindShift = 0x20
 	V8DataCodeKindMask  = 0xff
+
+	NodeTCTaggedSize       = 0x8
+	NodeTCJSMapTableOffset = 0x18
+	NodeTCFixedArrayHeader = 0x10
+	NodeTCHashCounts       = 0x3
+	NodeTCHashEntrySize    = 0x3
+	NodeTCHashLoadFactor   = 0x2
+	NodeTCMaxChain         = 0x10
+	NodeTCTestNone         = 0x0
+	NodeTCTestExpected     = 0x1
+	NodeTCTestOther        = 0x2
 
 	RubyFrameTypeNone     = 0x0
 	RubyFrameTypeCmeIseq  = 0x1
@@ -540,16 +565,15 @@ var MetricsTranslation = []metrics.MetricID{
 	0x30: metrics.IDHotspotUnsupportedFrameSize,
 	0x31: metrics.IDUnwindNativeSmallPC,
 	0x32: metrics.IDUnwindNativeErrLookupStackDeltaInnerMap,
-	0x33: metrics.IDUnwindNativeErrLookupStackDeltaOuterMap,
-	0x34: metrics.IDErrBPFCurrentComm,
+	0x33: metrics.IDErrBPFCurrentComm,
 	0x22: metrics.IDUnwindPHPAttempts,
 	0x23: metrics.IDUnwindPHPFrames,
 	0x24: metrics.IDUnwindPHPErrBadCurrentExecuteData,
 	0x25: metrics.IDUnwindPHPErrBadZendExecuteData,
 	0x26: metrics.IDUnwindPHPErrBadZendFunction,
 	0x27: metrics.IDUnwindPHPErrBadZendOpline,
-	0x35: metrics.IDUnwindRubyAttempts,
-	0x36: metrics.IDUnwindRubyFrames,
+	0x34: metrics.IDUnwindRubyAttempts,
+	0x35: metrics.IDUnwindRubyFrames,
 	0xf:  metrics.IDUnwindPerlAttempts,
 	0x10: metrics.IDUnwindPerlFrames,
 	0x11: metrics.IDUnwindPerlTLS,
@@ -557,77 +581,79 @@ var MetricsTranslation = []metrics.MetricID{
 	0x13: metrics.IDUnwindPerlReadContextStackEntry,
 	0x14: metrics.IDUnwindPerlResolveEGV,
 	0x2e: metrics.IDUnwindHotspotErrInvalidRA,
-	0x37: metrics.IDUnwindV8Attempts,
-	0x38: metrics.IDUnwindV8Frames,
-	0x39: metrics.IDUnwindV8ErrBadFP,
-	0x3a: metrics.IDUnwindV8ErrBadJSFunc,
-	0x3b: metrics.IDUnwindV8ErrBadCode,
-	0x3d: metrics.IDReportedPIDsErr,
-	0x3e: metrics.IDPIDEventsErr,
-	0x3c: metrics.IDUnwindNativeLr0,
-	0x3f: metrics.IDNumProcNew,
-	0x40: metrics.IDNumProcExit,
-	0x41: metrics.IDNumUnknownPC,
-	0x42: metrics.IDNumGenericPID,
-	0x43: metrics.IDUnwindPythonErrBadCFrameFrameAddr,
-	0x44: metrics.IDMaxTailCalls,
-	0x45: metrics.IDUnwindPythonErrNoProcInfo,
-	0x46: metrics.IDUnwindPythonErrBadAutoTlsKeyAddr,
-	0x47: metrics.IDUnwindPythonErrReadThreadStateAddr,
-	0x48: metrics.IDUnwindPythonErrReadTsdBase,
-	0x49: metrics.IDUnwindRubyErrNoProcInfo,
-	0x4a: metrics.IDUnwindRubyErrReadStackPtr,
-	0x4b: metrics.IDUnwindRubyErrReadStackSize,
-	0x4c: metrics.IDUnwindRubyErrReadCfp,
-	0x4d: metrics.IDUnwindRubyErrReadEp,
-	0x4e: metrics.IDUnwindRubyErrReadIseqBody,
-	0x51: metrics.IDUnwindNativeErrLrUnwindingMidTrace,
-	0x52: metrics.IDUnwindNativeErrReadKernelModeRegs,
-	0x53: metrics.IDUnwindNativeErrChaseIrqStackLink,
-	0x54: metrics.IDUnwindV8ErrNoProcInfo,
-	0x55: metrics.IDUnwindNativeErrBadUnwindInfoIndex,
-	0x56: metrics.IDUnwindDotnetAttempts,
-	0x57: metrics.IDUnwindDotnetFrames,
-	0x59: metrics.IDUnwindDotnetErrBadFP,
-	0x5a: metrics.IDUnwindDotnetErrCodeHeader,
-	0x5b: metrics.IDUnwindDotnetErrCodeTooLarge,
-	0x6c: metrics.IDUnwindRubyErrInvalidIseq,
-	0x6d: metrics.IDUnwindRubyErrReadMethodDef,
-	0x6e: metrics.IDUnwindRubyErrReadMethodType,
-	0x6f: metrics.IDUnwindRubyErrReadSvar,
-	0x70: metrics.IDUnwindRubyErrReadRbasicFlags,
-	0x71: metrics.IDUnwindRubyErrCmeMaxEp,
-	0x72: metrics.IDUnwindErrBadDTVRead,
-	0x67: metrics.IDUnwindNodeCustomLabelsAttempts,
-	0x68: metrics.IDUnwindNodeCustomLabelsSuccesses,
-	0x69: metrics.IDUnwindNodeCustomLabelsFailures,
-	0x63: metrics.IDUnwindLuaJITAttempts,
-	0x64: metrics.IDUnwindLuaJITErrNoProcInfo,
-	0x5c: metrics.IDUnwindNativeCustomLabelsErrReadTsdBase,
-	0x5d: metrics.IDUnwindNativeCustomLabelsErrReadData,
-	0x5e: metrics.IDUnwindNativeCustomLabelsErrReadKey,
-	0x5f: metrics.IDUnwindNativeCustomLabelsErrReadValue,
-	0x60: metrics.IDUnwindNativeCustomLabelsReadSuccesses,
-	0x61: metrics.IDUnwindNativeCustomLabelsAddErrors,
-	0x62: metrics.IDUnwindNativeCustomLabelsAddSuccesses,
-	0x65: metrics.IDUnwindLuaJITErrNoContext,
-	0x66: metrics.IDUnwindLuaJITErrLMismatch,
-	0x6a: metrics.IDUnwindGoLabelsAttempts,
-	0x6b: metrics.IDUnwindGoLabelsFailures,
-	0x73: metrics.IDBPFRingbufOutputErr,
-	0x74: metrics.IDUnwindNativeErrNoVMA,
-	0x75: metrics.IDUnwindNativeErrUnsupportedAnonymousMapping,
-	0x76: metrics.IDUnwindNativeErrNonExecutableVMA,
-	0x78: metrics.IDSamplesSkippedProcessTooNew,
-	0x79: metrics.IDNumSyncsFromPrctl,
-	0x7a: metrics.IDNumPriorityEventDeferred,
-	0x7b: metrics.IDUnwindGoAsmcgocallAttempts,
-	0x7c: metrics.IDUnwindGoAsmcgocallSuccess,
-	0x7d: metrics.IDUnwindGoAsmcgocallUnwindFailure,
-	0x7e: metrics.IDUnwindThreadContextErrReadTlsPtr,
-	0x7f: metrics.IDUnwindThreadContextErrReadThreadCtxBuf,
-	0x80: metrics.IDUnwindThreadContextReadSuccesses,
-	0x81: metrics.IDUnwindThreadContextAttrsTruncated,
-	0x82: metrics.IDNestedEventDrop,
-	0x77: metrics.IDCUPTIEventsRingbufFull,
+	0x36: metrics.IDUnwindV8Attempts,
+	0x37: metrics.IDUnwindV8Frames,
+	0x38: metrics.IDUnwindV8ErrBadFP,
+	0x39: metrics.IDUnwindV8ErrBadJSFunc,
+	0x3a: metrics.IDUnwindV8ErrBadCode,
+	0x3c: metrics.IDReportedPIDsErr,
+	0x3d: metrics.IDPIDEventsErr,
+	0x3b: metrics.IDUnwindNativeLr0,
+	0x3e: metrics.IDNumProcNew,
+	0x3f: metrics.IDNumProcExit,
+	0x40: metrics.IDNumUnknownPC,
+	0x41: metrics.IDNumGenericPID,
+	0x42: metrics.IDUnwindPythonErrBadCFrameFrameAddr,
+	0x43: metrics.IDMaxTailCalls,
+	0x44: metrics.IDUnwindPythonErrNoProcInfo,
+	0x45: metrics.IDUnwindPythonErrBadAutoTlsKeyAddr,
+	0x46: metrics.IDUnwindPythonErrReadThreadStateAddr,
+	0x47: metrics.IDUnwindPythonErrReadTsdBase,
+	0x48: metrics.IDUnwindRubyErrNoProcInfo,
+	0x49: metrics.IDUnwindRubyErrReadStackPtr,
+	0x4a: metrics.IDUnwindRubyErrReadStackSize,
+	0x4b: metrics.IDUnwindRubyErrReadCfp,
+	0x4c: metrics.IDUnwindRubyErrReadEp,
+	0x4d: metrics.IDUnwindRubyErrReadIseqBody,
+	0x50: metrics.IDUnwindNativeErrLrUnwindingMidTrace,
+	0x51: metrics.IDUnwindNativeErrReadKernelModeRegs,
+	0x52: metrics.IDUnwindNativeErrChaseIrqStackLink,
+	0x53: metrics.IDUnwindV8ErrNoProcInfo,
+	0x54: metrics.IDUnwindNativeErrBadUnwindInfoIndex,
+	0x55: metrics.IDUnwindDotnetAttempts,
+	0x56: metrics.IDUnwindDotnetFrames,
+	0x58: metrics.IDUnwindDotnetErrBadFP,
+	0x59: metrics.IDUnwindDotnetErrCodeHeader,
+	0x5a: metrics.IDUnwindDotnetErrCodeTooLarge,
+	0x6b: metrics.IDUnwindRubyErrInvalidIseq,
+	0x6c: metrics.IDUnwindRubyErrReadMethodDef,
+	0x6d: metrics.IDUnwindRubyErrReadMethodType,
+	0x6e: metrics.IDUnwindRubyErrReadSvar,
+	0x6f: metrics.IDUnwindRubyErrReadRbasicFlags,
+	0x70: metrics.IDUnwindRubyErrCmeMaxEp,
+	0x71: metrics.IDUnwindErrBadDTVRead,
+	0x66: metrics.IDUnwindNodeCustomLabelsAttempts,
+	0x67: metrics.IDUnwindNodeCustomLabelsSuccesses,
+	0x68: metrics.IDUnwindNodeCustomLabelsFailures,
+	0x62: metrics.IDUnwindLuaJITAttempts,
+	0x63: metrics.IDUnwindLuaJITErrNoProcInfo,
+	0x5b: metrics.IDUnwindNativeCustomLabelsErrReadTsdBase,
+	0x5c: metrics.IDUnwindNativeCustomLabelsErrReadData,
+	0x5d: metrics.IDUnwindNativeCustomLabelsErrReadKey,
+	0x5e: metrics.IDUnwindNativeCustomLabelsErrReadValue,
+	0x5f: metrics.IDUnwindNativeCustomLabelsReadSuccesses,
+	0x60: metrics.IDUnwindNativeCustomLabelsAddErrors,
+	0x61: metrics.IDUnwindNativeCustomLabelsAddSuccesses,
+	0x64: metrics.IDUnwindLuaJITErrNoContext,
+	0x65: metrics.IDUnwindLuaJITErrLMismatch,
+	0x69: metrics.IDUnwindGoLabelsAttempts,
+	0x6a: metrics.IDUnwindGoLabelsFailures,
+	0x72: metrics.IDBPFRingbufOutputErr,
+	0x73: metrics.IDUnwindNativeErrNoVMA,
+	0x74: metrics.IDUnwindNativeErrUnsupportedAnonymousMapping,
+	0x75: metrics.IDUnwindNativeErrNonExecutableVMA,
+	0x77: metrics.IDSamplesSkippedProcessTooNew,
+	0x78: metrics.IDNumSyncsFromPrctl,
+	0x79: metrics.IDNumPriorityEventDeferred,
+	0x7a: metrics.IDUnwindGoAsmcgocallAttempts,
+	0x7b: metrics.IDUnwindGoAsmcgocallSuccess,
+	0x7c: metrics.IDUnwindGoAsmcgocallUnwindFailure,
+	0x7d: metrics.IDUnwindThreadContextErrReadTlsPtr,
+	0x7e: metrics.IDUnwindThreadContextErrReadThreadCtxBuf,
+	0x7f: metrics.IDUnwindThreadContextReadSuccesses,
+	0x80: metrics.IDUnwindThreadContextAttrsTruncated,
+	0x81: metrics.IDNestedEventDrop,
+	0x82: metrics.IDUnwindThreadContextNodeErrRead,
+	0x83: metrics.IDUnwindThreadContextNodeErrInvalid,
+	0x76: metrics.IDCUPTIEventsRingbufFull,
 }
