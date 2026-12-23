@@ -5,6 +5,7 @@ package pfelf // import "go.opentelemetry.io/ebpf-profiler/libpf/pfelf"
 
 import (
 	"debug/elf"
+	"fmt"
 
 	"github.com/parca-dev/usdt"
 )
@@ -27,14 +28,20 @@ func (r *pfelfELFReader) Sections() ([]usdt.ELFSection, error) {
 			Name: s.Name,
 			Addr: s.Addr,
 		}
-		// Only read data for sections the parser needs
-		if s.Name == ".note.stapsdt" || s.Name == ".stapsdt.base" {
-			data, err := s.Data(16 * 1024)
-			if err != nil {
-				return nil, err
-			}
-			sections[i].Data = data
+		if s.Name != ".note.stapsdt" || s.FileSize == 0 {
+			continue
 		}
+		if s.Flags&elf.SHF_COMPRESSED != 0 {
+			return nil, fmt.Errorf("compressed %s section is unsupported", s.Name)
+		}
+		if s.FileSize > 16*1024 {
+			return nil, fmt.Errorf("%s section size %d is too large", s.Name, s.FileSize)
+		}
+		data := make([]byte, s.FileSize)
+		if _, err := s.ReadAt(data, 0); err != nil {
+			return nil, fmt.Errorf("read %s section: %w", s.Name, err)
+		}
+		sections[i].Data = data
 	}
 	return sections, nil
 }
