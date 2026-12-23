@@ -385,6 +385,7 @@ type V8ProcInfo struct {
 	Cped_offset                  uint32
 	Wrapped_object_offset        uint32
 	Js_dispatch_table_offset     uint32
+	Current_isolate              TLSVarInfo
 	Type_JSFunction_first        uint16
 	Type_JSFunction_last         uint16
 	Type_Code                    uint16
@@ -404,7 +405,7 @@ type V8ProcInfo struct {
 	Codekind_mask                uint8
 	Codekind_baseline            uint8
 	Leaptiering                  uint8
-	Pad_cgo_0                    [5]byte
+	Compressed                   bool
 }
 type NativeCustomLabelsProcInfo struct {
 	Current_set_tls_offset       uint64
@@ -481,7 +482,7 @@ const (
 	V8FrameTypeByteCode   = 0x1
 	V8FrameTypeNativeSFI  = 0x2
 	V8FrameTypeNativeCode = 0x3
-	V8FrameTypeMask       = 0x7
+	V8FrameTypeMask       = 0x3
 
 	V8DataDeltaMask     = 0xffffffff
 	V8DataCodeKindShift = 0x20

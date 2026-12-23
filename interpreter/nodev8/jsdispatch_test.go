@@ -161,9 +161,25 @@ func TestDecodeJsDispatchTableOffset(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			off, err := decodeJsDispatchTableOffset(tc.machine, tc.code, tc.addr)
+			off, err := decodeJsDispatchTableOffset(tc.machine, tc.code, tc.addr, false)
 			require.NoError(t, err)
 			assert.Equal(t, tc.offset, off)
 		})
+	}
+}
+
+func TestIsolateDispatchTableOffset(t *testing.T) {
+	for _, tc := range []struct {
+		arch elf.Machine
+		code []byte
+	}{
+		// Node 26 x86-64: mov rax, [rdi + 0x268], followed by the address check.
+		{elf.EM_X86_64, []byte{0x48, 0x8b, 0x87, 0x68, 0x02, 0, 0, 0x48, 0x8d, 0x50, 0xff, 0x48, 0x83, 0xfa, 0x43, 0x76, 7, 0xc3}},
+		// ldr x0, [x0, #0x268]; ret
+		{elf.EM_AARCH64, []byte{0x00, 0x34, 0x41, 0xf9, 0xc0, 0x03, 0x5f, 0xd6}},
+	} {
+		off, err := decodeJsDispatchTableOffset(tc.arch, tc.code, 0, true)
+		require.NoError(t, err)
+		assert.Equal(t, uint64(0x268), off)
 	}
 }

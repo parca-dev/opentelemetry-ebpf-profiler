@@ -21,9 +21,8 @@ package nodev8 // import "go.opentelemetry.io/ebpf-profiler/interpreter/nodev8"
 //
 //  2. Pregenerated and bundled ("snapshot") code. That is nodejs build system
 //     precompiles the support libraries, and bundles them as blob in the LOAD segment.
-//     This is recognized as being a large gap in stack deltas (area without any
-//     stack delta data) near the snapshot code. This area is hooked into using
-//     the interpreter ranges mechanism.
+//     Use the embedded code symbols when available, falling back to a gap in
+//     stack deltas near the snapshot code.
 //
 // For the introspection data the V8 build generates a number of v8dbg_* symbols in
 // the main binary. This has been always on for nodejs, and enabled also for chrome
@@ -32,13 +31,9 @@ package nodev8 // import "go.opentelemetry.io/ebpf-profiler/interpreter/nodev8"
 // be incomplete, and have some symbols removed accidentally. So various fallback
 // methods to get all relevant introspection data are needed.
 //
-// As minimal crash course, it is good to now that V8 uses Tagged machine words to
-// represent practically all things. The two main to know about are the pointer
-// to heap object (value looks like xxxxx01) and small integer (SMI) (the tag is
-// like xxxxxx0; on 64-bit machines the value is 32-bits and located on the high
-// bits, so it's more like xxxxxxxx00000000). All of the tag masks, values and
-// shifts are in the introspection data - however, these are assumed fixed for
-// the time being to generate faster and smaller code.
+// Heap references end in 01 and small integers (Smis) end in 0. With pointer
+// compression, references are 32-bit offsets into a 4 GiB cage and Smis use
+// the remaining 31 bits. Uncompressed Smis use the upper 32 bits of a word.
 //
 // Further all "heap objects" have basic runtime information including the object
 // type Tag which can be used to identify the object type at the address.
@@ -154,6 +149,7 @@ package nodev8 // import "go.opentelemetry.io/ebpf-profiler/interpreter/nodev8"
 
 import (
 	"bytes"
+	"debug/elf"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -171,6 +167,7 @@ import (
 	"github.com/elastic/go-freelru"
 
 	"go.opentelemetry.io/ebpf-profiler/interpreter"
+	"go.opentelemetry.io/ebpf-profiler/libc"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/libpf/pfelf"
 	"go.opentelemetry.io/ebpf-profiler/libpf/pfunsafe"
@@ -182,6 +179,7 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/reporter"
 	"go.opentelemetry.io/ebpf-profiler/successfailurecounter"
 	"go.opentelemetry.io/ebpf-profiler/support"
+	"go.opentelemetry.io/ebpf-profiler/tls"
 	"go.opentelemetry.io/ebpf-profiler/util"
 )
 
@@ -256,7 +254,8 @@ type v8Data struct {
 			SmiTagMask        uint32
 			HeapObjectTag     uint16
 			SmiTag            uint16 `zero:""`
-			SmiShiftSize      uint16
+			SmiShiftSize      uint16 `zero:""`
+			TaggedSize        uint16 `zero:""`
 
 			// https://chromium.googlesource.com/v8/v8.git/+/refs/tags/9.2.230.1/include/v8-internal.h#261
 			FirstNonstringType uint16
@@ -525,10 +524,12 @@ type v8Data struct {
 
 	// leaptiering is true if V8 was built with V8_ENABLE_LEAPTIERING.
 	leaptiering bool
+	perIsolate  bool
 
-	// jsDispatchTableOffset is the offset of js_dispatch_table_ in IsolateGroup.
+	// jsDispatchTableOffset is the offset of js_dispatch_table_ in the isolate or isolate group.
 	// Only valid if leaptiering = true.
 	jsDispatchTableOffset uint32
+	currentIsolate        tls.Var
 
 	// defaultIsolateGroupAddr is the address of the
 	// IsolateGroup::default_isolate_group_ pointer variable. eBPF reads the
@@ -545,6 +546,9 @@ type v8Instance struct {
 
 	d  *v8Data
 	rm remotememory.RemoteMemory
+
+	pendingIsolate *tls.VarLocation
+	procInfo       *support.V8ProcInfo
 
 	// addrToString maps a V8 string object address to a Go string literal
 	addrToString *freelru.LRU[libpf.Address, libpf.String]
@@ -598,6 +602,24 @@ type v8SFI struct {
 	funcStartPos          int
 	funcEndPos            int
 	bytecodeLength        uint32
+}
+
+// A shared libnode may use dynamic TLS. Complete the descriptor when libc
+// supplies the dynamic thread vector layout.
+func (i *v8Instance) UpdateLibcInfo(ebpf interpreter.EbpfHandler, pid libpf.PID, info libc.LibcInfo) error {
+	if i.pendingIsolate == nil || !info.HasDTVInfo() {
+		return nil
+	}
+	desc, err := i.pendingIsolate.VarInfo(info.DTVInfo)
+	if err != nil {
+		return err
+	}
+	i.procInfo.Current_isolate = desc
+	if err = ebpf.UpdateProcData(libpf.V8, pid, unsafe.Pointer(i.procInfo)); err != nil {
+		return err
+	}
+	i.pendingIsolate = nil
+	return nil
 }
 
 func (i *v8Instance) Detach(ebpf interpreter.EbpfHandler, pid libpf.PID) error {
@@ -769,10 +791,57 @@ func isSMI(val uint64) bool {
 	return val&SmiTagMask == SmiTag
 }
 
-// decideSMI extracts the integer value from a SMI. Returns zero for bad tag.
-func decodeSMI(val uint64) uint32 {
+// Stack slots and instruction addresses remain machine words even when
+// tagged fields in the heap occupy four bytes.
+func (d *v8Data) taggedSize() int {
+	if d.vmStructs.Fixed.TaggedSize == 4 {
+		return 4
+	}
+	return pointerSize
+}
+
+// A compressed heap reference is relative to its containing object's 4 GiB cage.
+func expandPointer(owner libpf.Address, value uint32) libpf.Address {
+	if value&HeapObjectTagMask != HeapObjectTag {
+		return 0
+	}
+	return owner&^0xffffffff | libpf.Address(value)
+}
+
+func (i *v8Instance) heapPtr(addr libpf.Address) libpf.Address {
+	if i.d.taggedSize() == 4 {
+		return expandPointer(addr, i.rm.Uint32(addr))
+	}
+	return i.rm.Ptr(addr)
+}
+
+func (d *v8Data) slotPtr(owner libpf.Address, data []byte, off uint) libpf.Address {
+	if d.taggedSize() == 4 {
+		return expandPointer(owner, npsr.Uint32(data, off))
+	}
+	return npsr.Ptr(data, off)
+}
+
+func (d *v8Data) slot(data []byte, idx int) uint64 {
+	if d.taggedSize() == 4 {
+		return uint64(npsr.Uint32(data, uint(idx)*4))
+	}
+	return npsr.Uint64(data, uint(idx)*pointerSize)
+}
+
+func (i *v8Instance) readSMI(addr libpf.Address) uint32 {
+	if i.d.taggedSize() == 4 {
+		return i.d.decodeSMI(uint64(i.rm.Uint32(addr)))
+	}
+	return i.d.decodeSMI(i.rm.Uint64(addr))
+}
+
+func (d *v8Data) decodeSMI(val uint64) uint32 {
 	if !isSMI(val) {
 		return 0
+	}
+	if d.taggedSize() == 4 {
+		return uint32(int32(val) >> SmiTagShift)
 	}
 	return uint32(val >> SmiValueShift)
 }
@@ -818,7 +887,7 @@ func (i *v8Instance) getObjectAddrAndType(taggedPtr libpf.Address) (libpf.Addres
 		return 0, 0, fmt.Errorf("%#x is not a tagged pointer", taggedPtr)
 	}
 	addr := taggedPtr &^ HeapObjectTagMask
-	taggedMapAddr := i.rm.Ptr(addr + libpf.Address(vms.HeapObject.Map))
+	taggedMapAddr := i.heapPtr(addr + libpf.Address(vms.HeapObject.Map))
 	if taggedMapAddr == 0 || !isHeapObject(taggedMapAddr) {
 		return 0, 0, fmt.Errorf("object map for %#x is not a valid heap pointer", taggedPtr)
 	}
@@ -851,7 +920,7 @@ func (i *v8Instance) getTypedObject(taggedPtr libpf.Address, expectedType uint16
 
 // readObjectPtr reads an object pointer, and parses it as a HeapObject pointer.
 func (i *v8Instance) readObjectPtr(addr libpf.Address) (libpf.Address, uint16, error) {
-	return i.getObjectAddrAndType(i.rm.Ptr(addr))
+	return i.getObjectAddrAndType(i.heapPtr(addr))
 }
 
 // readTypedObjectPtr reads an object pointer and makes sure it is a HeapObject of expected type
@@ -929,19 +998,19 @@ func (i *v8Instance) extractString(ptr libpf.Address, tag uint16, cb func(string
 		}
 		return int64(length), nil
 	case vms.Fixed.ConsStringTag:
-		n, err := i.extractString(i.rm.Ptr(ptr+libpf.Address(vms.ConsString.First)),
+		n, err := i.extractString(i.heapPtr(ptr+libpf.Address(vms.ConsString.First)),
 			0, cb, limit, depth-1)
 		if err != nil {
 			return n, err
 		}
-		m, err := i.extractString(i.rm.Ptr(ptr+libpf.Address(vms.ConsString.Second)),
+		m, err := i.extractString(i.heapPtr(ptr+libpf.Address(vms.ConsString.Second)),
 			0, cb, limit-n, depth-1)
 		if err != nil {
 			return n + m, err
 		}
 		return n + m, nil
 	case vms.Fixed.ThinStringTag:
-		return i.extractString(i.rm.Ptr(ptr+libpf.Address(vms.ThinString.Actual)),
+		return i.extractString(i.heapPtr(ptr+libpf.Address(vms.ThinString.Actual)),
 			0, cb, limit, depth-1)
 	default:
 		return 0, fmt.Errorf("unsupported string tag %#x", tag&vms.Fixed.StringRepresentationMask)
@@ -949,7 +1018,7 @@ func (i *v8Instance) extractString(ptr libpf.Address, tag uint16, cb func(string
 }
 
 func (i *v8Instance) extractStringPtr(ptr libpf.Address, cb func(string) error) error {
-	_, err := i.extractString(i.rm.Ptr(ptr), 0, cb, maxSourceStringBytes, maxStringDepth)
+	_, err := i.extractString(i.heapPtr(ptr), 0, cb, maxSourceStringBytes, maxStringDepth)
 	return err
 }
 
@@ -979,7 +1048,7 @@ func (i *v8Instance) getString(ptr libpf.Address, tag uint16) (libpf.String, err
 
 // getStringPtr reads a V8 string pointer and dereferences it.
 func (i *v8Instance) getStringPtr(ptr libpf.Address) (libpf.String, error) {
-	return i.getString(i.rm.Ptr(ptr), 0)
+	return i.getString(i.heapPtr(ptr), 0)
 }
 
 // analyzeScopeInfo reads and heuristically analyzes V8 ScopeInfo data. It tries to
@@ -991,7 +1060,7 @@ func (i *v8Instance) analyzeScopeInfo(ptr libpf.Address) (name libpf.String,
 	var data libpf.Address
 	if vms.ScopeInfo.HeapObject {
 		// ScopeInfo is HeapObject based (since V8 9.1.71)
-		data = ptr + libpf.Address(vms.HeapObject.Map+pointerSize)
+		data = ptr + libpf.Address(vms.HeapObject.Map+uint16(i.d.taggedSize()))
 	} else {
 		// ScopeInfo is FixedArray based (before V8 9.1.71)
 		data = ptr + libpf.Address(vms.FixedArray.Data)
@@ -1004,7 +1073,7 @@ func (i *v8Instance) analyzeScopeInfo(ptr libpf.Address) (name libpf.String,
 	//nolint:lll
 	// https://chromium.googlesource.com/v8/v8.git/+/refs/tags/9.2.230.1/src/objects/scope-info.tq#50
 	const numSlots = 16
-	const slotSize = pointerSize
+	slotSize := i.d.taggedSize()
 	slotData := make([]byte, numSlots*slotSize)
 	if err := i.rm.Read(data, slotData); err != nil {
 		return libpf.NullString, 0, 0
@@ -1027,22 +1096,21 @@ func (i *v8Instance) analyzeScopeInfo(ptr libpf.Address) (name libpf.String,
 		positionInfoStartIdx := 3
 		positionInfoEndIdx := 4
 
-		startPos = int(npsr.Uint64(slotData, uint(positionInfoStartIdx*slotSize)))
-		endPos = int(npsr.Uint64(slotData, uint(positionInfoEndIdx*slotSize)))
+		startPos = int(i.d.decodeSMI(i.d.slot(slotData, positionInfoStartIdx)))
+		endPos = int(i.d.decodeSMI(i.d.slot(slotData, positionInfoEndIdx)))
 	}
 	// Skip reserved slots and the context locals
 	ndx := int(vms.ScopeInfoIndex.FirstVars)
-	ndx += 2 * int(decodeSMI(npsr.Uint64(slotData,
-		uint(vms.ScopeInfoIndex.NContextLocals)*slotSize)))
+	ndx += 2 * int(i.d.decodeSMI(i.d.slot(slotData, int(vms.ScopeInfoIndex.NContextLocals))))
 
 	name = libpf.NullString
 	prev := uint64(HeapObjectTag)
 	for ; ndx < numSlots; ndx++ {
-		cur := npsr.Uint64(slotData, uint(ndx*slotSize))
+		cur := i.d.slot(slotData, ndx)
 		if name == libpf.NullString && isHeapObject(libpf.Address(cur)) {
 			// Just try getting the string ignoring errors and
 			// assume that first valid string is the function name
-			name, _ = i.getString(libpf.Address(cur), 0)
+			name, _ = i.getString(i.d.slotPtr(ptr, slotData, uint(ndx*slotSize)), 0)
 		}
 		// In recent versions, we'll have already found the begin/end positions at
 		// fixed indices, so just return. See the comment where isOld is defined for details.
@@ -1053,8 +1121,8 @@ func (i *v8Instance) analyzeScopeInfo(ptr libpf.Address) (name libpf.String,
 			// Assume that two numbers (first one lower than the second)
 			// is the start/end position pair. This also follows after
 			// function name, so break when found.
-			startPos = int(decodeSMI(prev))
-			endPos = int(decodeSMI(cur))
+			startPos = int(i.d.decodeSMI(prev))
+			endPos = int(i.d.decodeSMI(cur))
 			if startPos < endPos {
 				return name, startPos, endPos
 			}
@@ -1072,7 +1140,7 @@ func (i *v8Instance) analyzeScopeInfo(ptr libpf.Address) (name libpf.String,
 func (i *v8Instance) readFixedTable(addr libpf.Address, itemSize, maxItems uint32) ([]byte, error) {
 	vms := &i.d.vmStructs
 
-	numItems := decodeSMI(i.rm.Uint64(addr + libpf.Address(vms.FixedArrayBase.Length)))
+	numItems := i.readSMI(addr + libpf.Address(vms.FixedArrayBase.Length))
 	if maxItems != 0 && numItems > maxItems {
 		numItems = maxItems
 	}
@@ -1118,13 +1186,12 @@ func (i *v8Instance) getSource(addr libpf.Address) *v8Source {
 		var data []byte
 		data, err = i.readFixedTablePtr(
 			addr+libpf.Address(vms.Script.LineEnds),
-			vms.Type.FixedArray, 8, 0)
+			vms.Type.FixedArray, uint32(i.d.taggedSize()), 0)
 		log.Debugf("Reading LineEnds: %d: %v", len(data), err)
 		if err == nil {
-			lines := make([]uint32, len(data)/8)
-			for i := range lines {
-				val := npsr.Uint64(data, uint(i*8))
-				lines[i] = decodeSMI(val)
+			lines := make([]uint32, len(data)/i.d.taggedSize())
+			for idx := range lines {
+				lines[idx] = i.d.decodeSMI(i.d.slot(data, idx))
 			}
 			src.lineTable = lines
 		}
@@ -1203,7 +1270,7 @@ func (i *v8Instance) getSFI(taggedPtr libpf.Address) (*v8SFI, error) {
 		fdAddr, fdType, _ = i.readObjectPtr(fdAddr + libpf.Address(vms.Code.DeoptimizationData))
 	}
 	if fdType == vms.Type.BytecodeArray {
-		length := decodeSMI(i.rm.Uint64(fdAddr + libpf.Address(vms.FixedArrayBase.Length)))
+		length := i.readSMI(fdAddr + libpf.Address(vms.FixedArrayBase.Length))
 		sfi.bytecodeLength = length
 		if length > 0 && length < 512*1024 && vms.BytecodeArray.Data != 0 {
 			log.Debugf("Bytecode available, %d bytes", length)
@@ -1265,7 +1332,7 @@ func (i *v8Instance) readCode(taggedPtr, sfiPtr libpf.Address, sfi *v8SFI) (*v8C
 	codeKind := uint8((codeFlags & vms.CodeKind.FieldMask) >> vms.CodeKind.FieldShift)
 
 	// Read in full source position tables
-	sourcePositionPtr := npsr.Ptr(code, uint(vms.Code.SourcePositionTable))
+	sourcePositionPtr := i.d.slotPtr(codeAddr, code, uint(vms.Code.SourcePositionTable))
 	sourcePositionPtr, err = i.getTypedObject(sourcePositionPtr, types.SourcePositionTable)
 	if err != nil {
 		return nil, fmt.Errorf("code source position pointer read: %v", err)
@@ -1290,7 +1357,7 @@ func (i *v8Instance) readCode(taggedPtr, sfiPtr libpf.Address, sfi *v8SFI) (*v8C
 	}
 
 	// Read the deoptimization data
-	deoptimizationDataPtr := npsr.Ptr(code, uint(vms.Code.DeoptimizationData))
+	deoptimizationDataPtr := i.d.slotPtr(codeAddr, code, uint(vms.Code.DeoptimizationData))
 	deoptimizationDataPtr, err = i.getTypedObject(deoptimizationDataPtr, types.DeoptimizationData)
 	if err != nil {
 		return nil, fmt.Errorf("deoptimization data pointer read: %v", err)
@@ -1299,38 +1366,38 @@ func (i *v8Instance) readCode(taggedPtr, sfiPtr libpf.Address, sfi *v8SFI) (*v8C
 	// but for now the layout is the same as FixedArray, so it's fine if what follows
 	// assumes FixedArray.
 	numItemsNeeded := uint32(vms.DeoptimizationDataIndex.InliningPositions + 1)
-	deoptimizationData, err := i.readFixedTable(deoptimizationDataPtr, pointerSize, numItemsNeeded)
+	slotSize := uint32(i.d.taggedSize())
+	deoptimizationData, err := i.readFixedTable(deoptimizationDataPtr, slotSize, numItemsNeeded)
 	if err != nil {
 		return nil, fmt.Errorf("deoptimization pointer read: %v", err)
 	}
-	if len(deoptimizationData) < pointerSize*int(numItemsNeeded) {
+	if len(deoptimizationData) < int(slotSize*numItemsNeeded) {
 		return nil, fmt.Errorf("DeoptimizationData array length too small: %d",
 			len(deoptimizationData))
 	}
 
 	// Read the Code's deoptimization data
-	numSFI := decodeSMI(npsr.Uint64(deoptimizationData,
-		uint(vms.DeoptimizationDataIndex.InlinedFunctionCount*pointerSize)))
+	numSFI := i.d.decodeSMI(i.d.slot(deoptimizationData, int(vms.DeoptimizationDataIndex.InlinedFunctionCount)))
 
 	var inliningSFIs, inliningPositions []byte
 	if numSFI > 0 {
 		// The first numSFI entries of literal array are the pointers for
 		// inlined function's SFI structures
-		literalArrayPtr := npsr.Ptr(deoptimizationData,
-			uint(vms.DeoptimizationDataIndex.LiteralArray*pointerSize))
+		literalArrayPtr := i.d.slotPtr(deoptimizationDataPtr, deoptimizationData,
+			uint(vms.DeoptimizationDataIndex.LiteralArray)*uint(slotSize))
 		literalArrayPtr, err = i.getTypedObject(literalArrayPtr, types.DeoptimizationLiteralArray)
 		if err != nil {
 			return nil, fmt.Errorf("literal array pointer read: %v", err)
 		}
 
-		inliningSFIs, err = i.readFixedTable(literalArrayPtr, pointerSize, numSFI)
+		inliningSFIs, err = i.readFixedTable(literalArrayPtr, slotSize, numSFI)
 		if err != nil {
 			return nil, fmt.Errorf("literal array data read: %v", err)
 		}
 
 		// Read the complete inlining positions structure
-		inliningPositionsPtr := npsr.Ptr(deoptimizationData,
-			uint(vms.DeoptimizationDataIndex.InliningPositions*pointerSize))
+		inliningPositionsPtr := i.d.slotPtr(deoptimizationDataPtr, deoptimizationData,
+			uint(vms.DeoptimizationDataIndex.InliningPositions)*uint(slotSize))
 		inliningPositionsPtr, err = i.getTypedObject(inliningPositionsPtr, types.InliningPositions)
 		if err != nil {
 			return nil, fmt.Errorf("inlining position pointer read: %v", err)
@@ -1450,11 +1517,16 @@ func (pos sourcePosition) scriptOffset() int32 {
 
 // decodePosition walks the given position table to find the value matching 'delta'.
 // This maps a byte/native code 'delta' to a source code position (byte offset).
-func decodePosition(table []byte, delta uint64) sourcePosition {
+func (d *v8Data) decodePosition(table []byte, delta uint64) sourcePosition {
 	// Logically the position table consists of lines with number pairs:
 	// (code position, source position) and is sorted monotonically by the
-	// code position. The actual stored zigzag value for both entries the
-	// delta from previous entry.
+	// code position. The low bit of the code delta encodes statement status.
+	// V8 added a second flag for breakable positions in 13.7.
+	// https://github.com/v8/v8/commit/3e2c9bb7a6
+	flagBits := uint(1)
+	if d.version >= v8Ver(13, 7, 0) {
+		flagBits = 2
+	}
 
 	r := bytes.NewReader(table)
 	//nolint:lll
@@ -1464,18 +1536,14 @@ func decodePosition(table []byte, delta uint64) sourcePosition {
 	codePos := int64(-1)
 	sourcePos := int64(0)
 	for {
-		codeDelta, err := decodeVLQ(r)
+		codeDelta, err := decodeUVLQ(r)
 		if err != nil {
 			if err == io.EOF {
 				return sourcePosition(sourcePos)
 			}
 			return 1
 		}
-		if codeDelta >= 0 {
-			codePos += codeDelta
-		} else {
-			codePos -= codeDelta + 1
-		}
+		codePos += int64(codeDelta >> flagBits)
 
 		// Stop when we find a code position greater than the one we are looking for
 		if codePos > int64(delta) {
@@ -1579,7 +1647,7 @@ func (i *v8Instance) generateNativeFrame(sourcePos sourcePosition, sfi *v8SFI,
 
 // appendBytecodeFrame symbolizes and records to a trace a Bytecode based frame.
 func (i *v8Instance) appendBytecodeFrame(sfi *v8SFI, delta uint64, frames *libpf.Frames) {
-	sourcePos := decodePosition(sfi.bytecodePositionTable, delta)
+	sourcePos := i.d.decodePosition(sfi.bytecodePositionTable, delta)
 	lineNo, column := sfi.scriptOffsetToLine(sourcePos)
 	i.appendFrame(frames, sfi, lineNo, column)
 }
@@ -1700,7 +1768,7 @@ func (i *v8Instance) codePosition(code *v8Code, delta uint32) sourcePosition {
 	if code.isBaseline {
 		return sourcePosition(i.mapBaselineCodeOffsetToBytecode(code, delta))
 	}
-	return decodePosition(code.codePositionTable, uint64(delta))
+	return i.d.decodePosition(code.codePositionTable, uint64(delta))
 }
 
 // symbolizeBaselineCode symbolizes and records to a trace a Baseline Code based frame.
@@ -1746,7 +1814,7 @@ func (i *v8Instance) symbolizeCode(code *v8Code, delta uint64, returnAddress boo
 		funcID := npsr.Int32(code.inliningPositions, itemOff+8)
 		inlinedSFI := sfi
 		if funcID >= 0 {
-			sfiPtr := npsr.Ptr(code.inliningSFIs, uint(funcID)*pointerSize)
+			sfiPtr := i.d.slotPtr(code.sfiPtr, code.inliningSFIs, uint(funcID)*uint(i.d.taggedSize()))
 			inlinedSFI, err = i.getSFI(sfiPtr)
 			if err != nil {
 				return fmt.Errorf("failed to get inlined SFI: %w", err)
@@ -1860,13 +1928,23 @@ func (d *v8Data) Attach(ebpf interpreter.EbpfHandler, pid libpf.PID, bias libpf.
 		Codekind_mask:     uint8(vms.CodeKind.FieldMask),
 		Codekind_baseline: vms.CodeKind.Baseline,
 
+		Compressed:            d.taggedSize() == 4,
 		Isolate_sym:           uint64(d.isolateSym),
 		Cped_offset:           d.cpedOffset,
 		Wrapped_object_offset: d.wrappedObjectOffset,
 	}
+	var pendingIsolate *tls.VarLocation
 	if d.leaptiering {
 		data.Leaptiering = 1
-		data.Default_isolate_group_addr = uint64(d.defaultIsolateGroupAddr + bias)
+		if d.perIsolate {
+			var err error
+			data.Current_isolate, pendingIsolate, err = d.currentIsolate.Locate(rm, bias)
+			if err != nil {
+				log.Debugf("V8: current isolate TLS unavailable: %v", err)
+			}
+		} else {
+			data.Default_isolate_group_addr = uint64(d.defaultIsolateGroupAddr + bias)
+		}
 		data.Js_dispatch_table_offset = d.jsDispatchTableOffset
 	}
 	if err := ebpf.UpdateProcData(libpf.V8, pid, unsafe.Pointer(&data)); err != nil {
@@ -1905,17 +1983,19 @@ func (d *v8Data) Attach(ebpf interpreter.EbpfHandler, pid libpf.PID, bias libpf.
 	}
 
 	return &v8Instance{
-		d:             d,
-		rm:            rm,
-		mappings:      make(map[process.RawMapping]*uint32),
-		prefixes:      make(map[lpm.Prefix]*uint32),
-		addrToString:  addrToString,
-		addrToCode:    addrToCode,
-		addrToSFI:     addrToSFI,
-		addrToSource:  addrToSource,
-		addrToType:    addrToType,
-		fileToDebugID: fileToDebugID,
-		pid:           pid,
+		pendingIsolate: pendingIsolate,
+		procInfo:       &data,
+		d:              d,
+		rm:             rm,
+		mappings:       make(map[process.RawMapping]*uint32),
+		prefixes:       make(map[lpm.Prefix]*uint32),
+		addrToString:   addrToString,
+		addrToCode:     addrToCode,
+		addrToSFI:      addrToSFI,
+		addrToSource:   addrToSource,
+		addrToType:     addrToType,
+		fileToDebugID:  fileToDebugID,
+		pid:            pid,
 	}, nil
 }
 
@@ -1932,6 +2012,18 @@ func (i *v8Instance) UsesAnonymousMappings() bool {
 	return true
 }
 
+func (d *v8Data) validTagging() bool {
+	f := d.vmStructs.Fixed
+	switch f.TaggedSize {
+	case 4:
+		return f.SmiShiftSize == 0
+	case 0, pointerSize:
+		return f.SmiShiftSize == SmiValueShift-SmiTagShift
+	default:
+		return false
+	}
+}
+
 func (d *v8Data) readIntrospectionData(ef *pfelf.File) error {
 	// Read the variables from the pfelf.File so we avoid failures if the process
 	// exists during extraction of the introspection data.
@@ -1939,6 +2031,8 @@ func (d *v8Data) readIntrospectionData(ef *pfelf.File) error {
 
 	// Enumerate all symbols we are interested in
 	vms := &d.vmStructs
+	// A missing shift must not look like the valid zero of compressed builds.
+	vms.Fixed.SmiShiftSize = ^uint16(0)
 	vmVal := reflect.ValueOf(vms).Elem()
 	vmType := reflect.TypeOf(vms).Elem()
 	for i := 0; i < vmVal.NumField(); i++ {
@@ -2048,12 +2142,13 @@ func (d *v8Data) readIntrospectionData(ef *pfelf.File) error {
 		vms.Fixed.FirstJSFunctionType = vms.Type.JSFunction
 		vms.Fixed.LastJSFunctionType = vms.Fixed.FirstJSFunctionType + numJSFuncTypes - 1
 	}
+	taggedSize := uint16(d.taggedSize())
 	if vms.JSFunction.Code == 0 {
 		if d.version >= v8Ver(11, 7, 368) {
-			vms.JSFunction.Code = vms.JSFunction.SharedFunctionInfo - pointerSize
+			vms.JSFunction.Code = vms.JSFunction.SharedFunctionInfo - taggedSize
 		} else {
 			// At least back to V8 8.4
-			vms.JSFunction.Code = vms.JSFunction.SharedFunctionInfo + 3*pointerSize
+			vms.JSFunction.Code = vms.JSFunction.SharedFunctionInfo + 3*taggedSize
 		}
 	}
 	if vms.Code.InstructionSize != 0 {
@@ -2062,10 +2157,10 @@ func (d *v8Data) readIntrospectionData(ef *pfelf.File) error {
 				// An extra pointer-sized variable for "code wrapper" was introduced
 				// between `InstructionStart` and `PositionTable`, so the offset here becomes
 				// 3 instead of 2.
-				vms.Code.SourcePositionTable = vms.Code.InstructionStart - 3*pointerSize
+				vms.Code.SourcePositionTable = vms.Code.InstructionStart - 3*taggedSize
 			} else {
 				// At least back to V8 8.4
-				vms.Code.SourcePositionTable = vms.Code.InstructionSize - 2*pointerSize
+				vms.Code.SourcePositionTable = vms.Code.InstructionSize - 2*taggedSize
 			}
 		}
 		if vms.Code.Flags == 0 {
@@ -2075,10 +2170,10 @@ func (d *v8Data) readIntrospectionData(ef *pfelf.File) error {
 	} else if vms.Code.SourcePositionTable != 0 {
 		// Likely V8 11.x where the Code postmortem data was accidentally deleted
 		if vms.Code.DeoptimizationData == 0 {
-			vms.Code.DeoptimizationData = vms.Code.SourcePositionTable - pointerSize
+			vms.Code.DeoptimizationData = vms.Code.SourcePositionTable - taggedSize
 		}
 		if vms.Code.InstructionStart == 0 {
-			vms.Code.InstructionStart = vms.Code.SourcePositionTable + 2*pointerSize
+			vms.Code.InstructionStart = vms.Code.SourcePositionTable + 2*taggedSize
 		}
 		if vms.Code.Flags == 0 {
 			vms.Code.Flags = vms.Code.InstructionStart + pointerSize
@@ -2097,11 +2192,11 @@ func (d *v8Data) readIntrospectionData(ef *pfelf.File) error {
 	if vms.Code.DeoptimizationData == 0 && vms.Code.SourcePositionTable != 0 {
 		// Used unconditionally, pending patch for V8 to export this
 		// At least back to V8 7.2
-		vms.Code.DeoptimizationData = vms.Code.SourcePositionTable - pointerSize
+		vms.Code.DeoptimizationData = vms.Code.SourcePositionTable - taggedSize
 	}
 	if vms.Script.Source == 0 {
 		// At least back to V8 8.4
-		vms.Script.Source = vms.Script.Name - pointerSize
+		vms.Script.Source = vms.Script.Name - taggedSize
 	}
 	// Lost in V8 9.4
 	if vms.BytecodeArray.SourcePositionTable == 0 {
@@ -2132,11 +2227,11 @@ func (d *v8Data) readIntrospectionData(ef *pfelf.File) error {
 		default:
 			nptrs = 2
 		}
-		vms.BytecodeArray.SourcePositionTable = vms.FixedArrayBase.Length + nptrs*pointerSize
+		vms.BytecodeArray.SourcePositionTable = vms.FixedArrayBase.Length + nptrs*taggedSize
 	}
 	if vms.BytecodeArray.Data == 0 {
 		// At least back to V8 8.4 (16 = 3*int32 + uint16)
-		vms.BytecodeArray.Data = vms.BytecodeArray.SourcePositionTable + pointerSize + 14
+		vms.BytecodeArray.Data = vms.BytecodeArray.SourcePositionTable + taggedSize + 14
 	}
 	if vms.DeoptimizationDataIndex.InlinedFunctionCount == 0 {
 		vms.DeoptimizationDataIndex.InlinedFunctionCount = 1
@@ -2171,7 +2266,7 @@ func (d *v8Data) readIntrospectionData(ef *pfelf.File) error {
 	}
 	if vms.BaselineData.Data == 0 && vms.CodeKind.FieldMask != 0 {
 		// Unfortunately no metadata currently. Has been static.
-		vms.BaselineData.Data = vms.HeapObject.Map + 2*pointerSize
+		vms.BaselineData.Data = vms.HeapObject.Map + 2*taggedSize
 	}
 
 	if vms.SharedFunctionInfo.FunctionData == 0 {
@@ -2182,7 +2277,7 @@ func (d *v8Data) readIntrospectionData(ef *pfelf.File) error {
 		// Anyway, the way this works is changing with V8_SANDBOX,
 		// but Node doesn't turn that on,
 		// so we can probably get away with just hardcoding it for now.
-		vms.SharedFunctionInfo.FunctionData = 8
+		vms.SharedFunctionInfo.FunctionData = taggedSize
 	}
 	if d.version >= v8Ver(12, 5, 0) {
 		// This changed in f6c936e836b4d8ffafe790bcc3586f2ba5ffcf74
@@ -2260,7 +2355,19 @@ func (d *v8Data) readIntrospectionData(ef *pfelf.File) error {
 	return nil
 }
 
-func locateSnapshotArea(info *interpreter.LoaderInfo, syms relevantSymbols) util.Range {
+func locateSnapshotArea(info *interpreter.LoaderInfo, ef *pfelf.File, syms relevantSymbols) util.Range {
+	// Linkers can place the builtins far from DefaultSnapshotBlob. The size
+	// symbol holds a uint32, independent of the code symbol's ELF st_size.
+	if syms.EmbeddedCode != nil && syms.EmbeddedCodeSize != nil {
+		start := uint64(syms.EmbeddedCode.Address)
+		size, err := ef.GetRemoteMemory().ReadUint32(libpf.Address(syms.EmbeddedCodeSize.Address))
+		end := start + uint64(size)
+		if seg := ef.ProgByVirtualAddress(start); err == nil && end > start && seg != nil &&
+			seg.Flags&elf.PF_X != 0 && end-seg.Vaddr <= seg.Filesz {
+			return util.Range{Start: start, End: end}
+		}
+	}
+
 	sym := syms.DefaultSnapshotBlob
 	if sym == nil {
 		return util.Range{}
@@ -2294,10 +2401,13 @@ func locateSnapshotArea(info *interpreter.LoaderInfo, syms relevantSymbols) util
 // Fields tagged with `optional:"true"` only exist in some V8 builds and
 // their absence does not trigger a symtab scan in lookupRelevantSymbols.
 type relevantSymbols struct {
+	EmbeddedCode        *libpf.Symbol `sym:"v8_Default_embedded_blob_code_"`
+	EmbeddedCodeSize    *libpf.Symbol `sym:"v8_Default_embedded_blob_code_size_"`
 	DefaultSnapshotBlob *libpf.Symbol `sym:"_ZN2v88internal8Snapshot19DefaultSnapshotBlobEv"`
 	BytecodeSizes       *libpf.Symbol `sym:"_ZN2v88internal11interpreter9Bytecodes14kBytecodeSizesE"`
 
 	// Leaptiering symbols, present only when V8 is built with V8_ENABLE_LEAPTIERING.
+	IsolateDispatchTable   *libpf.Symbol `sym:"_ZN2v88internal17ExternalReference25js_dispatch_table_addressEPNS0_7IsolateE" optional:"true"`
 	JSDispatchTableAddress *libpf.Symbol `sym:"_ZN2v88internal17ExternalReference25js_dispatch_table_addressEv" optional:"true"`
 	DefaultIsolateGroup    *libpf.Symbol `sym:"_ZN2v88internal12IsolateGroup22default_isolate_group_E" optional:"true"`
 
@@ -2469,9 +2579,10 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpr
 	d := &v8Data{
 		fileID:        info.FileID(),
 		version:       version,
-		snapshotRange: locateSnapshotArea(info, syms),
-		leaptiering:   syms.JSDispatchTableAddress != nil && syms.DefaultIsolateGroup != nil,
+		snapshotRange: locateSnapshotArea(info, ef, syms),
+		perIsolate:    syms.IsolateDispatchTable != nil,
 	}
+	d.leaptiering = d.perIsolate || (syms.JSDispatchTableAddress != nil && syms.DefaultIsolateGroup != nil)
 	if d.leaptiering {
 		offset, err := findJsDispatchTableOffset(ef, syms)
 		if err != nil {
@@ -2479,6 +2590,13 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpr
 			d.leaptiering = false
 		}
 		d.jsDispatchTableOffset = uint32(offset)
+	}
+	if d.leaptiering && d.perIsolate {
+		d.currentIsolate, err = tls.Resolve(ef, syms.CurrentIsolate)
+		if err != nil {
+			log.Warnf("V8: failed to resolve current isolate TLS: %v", err)
+			d.leaptiering = false
+		}
 	}
 	if syms.DefaultIsolateGroup != nil {
 		d.defaultIsolateGroupAddr = libpf.Address(syms.DefaultIsolateGroup.Address)
@@ -2519,7 +2637,7 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo) (interpr
 	if vms.Fixed.HeapObjectTag != HeapObjectTag ||
 		vms.Fixed.HeapObjectTagMask != HeapObjectTagMask ||
 		vms.Fixed.SmiTag != SmiTag || vms.Fixed.SmiTagMask != SmiTagMask ||
-		vms.Fixed.SmiShiftSize != SmiValueShift-SmiTagShift {
+		!d.validTagging() {
 		return nil, errors.New("incompatible tagging scheme")
 	}
 

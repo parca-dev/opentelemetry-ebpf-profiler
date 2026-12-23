@@ -335,7 +335,8 @@ static EBPF_INLINE bool maybe_add_node_custom_labels(PerCPURecord *record)
   u32 pid                          = record->trace.pid;
   V8ProcInfo *v8_proc              = bpf_map_lookup_elem(&v8_procs, &pid);
   NativeCustomLabelsProcInfo *proc = bpf_map_lookup_elem(&cl_procs, &pid);
-  if (!v8_proc || !proc || !proc->has_als_data) {
+  // The custom label walker below assumes uncompressed OrderedHashMap slots.
+  if (!v8_proc || v8_proc->compressed || !proc || !proc->has_als_data) {
     DEBUG_PRINT("node cl: pid %d does not support node custom labels", pid);
     return true;
   }
