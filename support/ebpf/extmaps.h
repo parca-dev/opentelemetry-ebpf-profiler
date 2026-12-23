@@ -20,23 +20,8 @@ extern struct v8_procs_t v8_procs;
 extern struct beam_procs_t beam_procs;
 extern struct thread_context_procs_t thread_context_procs;
 extern struct usdt_specs_t usdt_specs;
-extern struct exe_id_to_8_stack_deltas_t exe_id_to_8_stack_deltas;
-extern struct exe_id_to_9_stack_deltas_t exe_id_to_9_stack_deltas;
-extern struct exe_id_to_10_stack_deltas_t exe_id_to_10_stack_deltas;
-extern struct exe_id_to_11_stack_deltas_t exe_id_to_11_stack_deltas;
-extern struct exe_id_to_12_stack_deltas_t exe_id_to_12_stack_deltas;
-extern struct exe_id_to_13_stack_deltas_t exe_id_to_13_stack_deltas;
-extern struct exe_id_to_14_stack_deltas_t exe_id_to_14_stack_deltas;
-extern struct exe_id_to_15_stack_deltas_t exe_id_to_15_stack_deltas;
-extern struct exe_id_to_16_stack_deltas_t exe_id_to_16_stack_deltas;
-extern struct exe_id_to_17_stack_deltas_t exe_id_to_17_stack_deltas;
-extern struct exe_id_to_18_stack_deltas_t exe_id_to_18_stack_deltas;
-extern struct exe_id_to_19_stack_deltas_t exe_id_to_19_stack_deltas;
-extern struct exe_id_to_20_stack_deltas_t exe_id_to_20_stack_deltas;
-extern struct exe_id_to_21_stack_deltas_t exe_id_to_21_stack_deltas;
-extern struct exe_id_to_22_stack_deltas_t exe_id_to_22_stack_deltas;
-extern struct exe_id_to_23_stack_deltas_t exe_id_to_23_stack_deltas;
-extern struct exe_id_to_stackdelta_meta_t exe_id_to_stackdelta_meta;
+
+extern struct exe_id_to_stack_deltas_t exe_id_to_stack_deltas;
 extern struct unwind_info_array_t unwind_info_array;
 
 #if defined(TESTING_COREDUMP)
