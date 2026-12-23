@@ -212,3 +212,19 @@ func TestCompressedScopeInfo(t *testing.T) {
 	assert.Equal(t, 11, start)
 	assert.Equal(t, 30, end)
 }
+
+func TestPositionTableFlags(t *testing.T) {
+	// Positions at code offsets 0 and 5, with the statement flag on the
+	// first entry and a breakable expression on the second.
+	for _, tc := range []struct {
+		version uint32
+		table   []byte
+	}{
+		{v8Ver(13, 6, 233), []byte{2, 40, 11, 20}},
+		{v8Ver(14, 6, 202), []byte{7, 40, 22, 20}},
+	} {
+		d := v8Data{version: tc.version}
+		assert.Equal(t, sourcePosition(20), d.decodePosition(tc.table, 4))
+		assert.Equal(t, sourcePosition(30), d.decodePosition(tc.table, 5))
+	}
+}

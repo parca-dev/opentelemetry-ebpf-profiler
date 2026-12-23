@@ -1517,11 +1517,16 @@ func (pos sourcePosition) scriptOffset() int32 {
 
 // decodePosition walks the given position table to find the value matching 'delta'.
 // This maps a byte/native code 'delta' to a source code position (byte offset).
-func decodePosition(table []byte, delta uint64) sourcePosition {
+func (d *v8Data) decodePosition(table []byte, delta uint64) sourcePosition {
 	// Logically the position table consists of lines with number pairs:
 	// (code position, source position) and is sorted monotonically by the
-	// code position. The actual stored zigzag value for both entries the
-	// delta from previous entry.
+	// code position. The low bit of the code delta encodes statement status.
+	// V8 added a second flag for breakable positions in 13.7.
+	// https://github.com/v8/v8/commit/3e2c9bb7a6
+	flagBits := uint(1)
+	if d.version >= v8Ver(13, 7, 0) {
+		flagBits = 2
+	}
 
 	r := bytes.NewReader(table)
 	//nolint:lll
@@ -1531,18 +1536,14 @@ func decodePosition(table []byte, delta uint64) sourcePosition {
 	codePos := int64(-1)
 	sourcePos := int64(0)
 	for {
-		codeDelta, err := decodeVLQ(r)
+		codeDelta, err := decodeUVLQ(r)
 		if err != nil {
 			if err == io.EOF {
 				return sourcePosition(sourcePos)
 			}
 			return 1
 		}
-		if codeDelta >= 0 {
-			codePos += codeDelta
-		} else {
-			codePos -= codeDelta + 1
-		}
+		codePos += int64(codeDelta >> flagBits)
 
 		// Stop when we find a code position greater than the one we are looking for
 		if codePos > int64(delta) {
@@ -1646,7 +1647,7 @@ func (i *v8Instance) generateNativeFrame(sourcePos sourcePosition, sfi *v8SFI,
 
 // appendBytecodeFrame symbolizes and records to a trace a Bytecode based frame.
 func (i *v8Instance) appendBytecodeFrame(sfi *v8SFI, delta uint64, frames *libpf.Frames) {
-	sourcePos := decodePosition(sfi.bytecodePositionTable, delta)
+	sourcePos := i.d.decodePosition(sfi.bytecodePositionTable, delta)
 	lineNo, column := sfi.scriptOffsetToLine(sourcePos)
 	i.appendFrame(frames, sfi, lineNo, column)
 }
@@ -1767,7 +1768,7 @@ func (i *v8Instance) codePosition(code *v8Code, delta uint32) sourcePosition {
 	if code.isBaseline {
 		return sourcePosition(i.mapBaselineCodeOffsetToBytecode(code, delta))
 	}
-	return decodePosition(code.codePositionTable, uint64(delta))
+	return i.d.decodePosition(code.codePositionTable, uint64(delta))
 }
 
 // symbolizeBaselineCode symbolizes and records to a trace a Baseline Code based frame.
