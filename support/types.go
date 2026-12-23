@@ -69,7 +69,7 @@ const (
 const UnwindInfoMaxEntries = 0x8000
 
 const (
-	MetricIDBeginCumulative = 0x82
+	MetricIDBeginCumulative = 0x84
 )
 
 const (
@@ -373,7 +373,9 @@ type RubyProcInfo struct {
 	Pad_cgo_0                    [4]byte
 }
 type ThreadContextProcInfo struct {
-	Tls TLSVarInfo
+	Tls       TLSVarInfo
+	Schema    uint8
+	Pad_cgo_0 [3]byte
 }
 type V8ProcInfo struct {
 	Default_isolate_group_addr   uint64
@@ -419,11 +421,17 @@ const (
 	Sizeof_TraceHeader   = 0x370
 	Sizeof_TraceWithData = 0x370 + 0x6320
 	Sizeof_GolangLabel   = 0x50
+	Sizeof_NodeThreadCtx = 0x20
 
 	sizeof_PHPProcInfo           = 0x18
 	sizeof_RubyProcInfo          = 0x40
-	sizeof_ThreadContextProcInfo = 0xc
+	sizeof_ThreadContextProcInfo = 0x10
 	sizeof_GoRuntimeOffsets      = 0x30
+)
+
+const (
+	ThreadCtxSchemaTLSDesc uint8 = 0x0
+	ThreadCtxSchemaNodeJS  uint8 = 0x1
 )
 
 const (
@@ -482,6 +490,17 @@ const (
 	V8DataDeltaMask     = 0xffffffff
 	V8DataCodeKindShift = 0x20
 	V8DataCodeKindMask  = 0xff
+
+	NodeTCTaggedSize       = 0x8
+	NodeTCJSMapTableOffset = 0x18
+	NodeTCFixedArrayHeader = 0x10
+	NodeTCHashCounts       = 0x3
+	NodeTCHashEntrySize    = 0x3
+	NodeTCHashLoadFactor   = 0x2
+	NodeTCMaxChain         = 0x10
+	NodeTCTestNone         = 0x0
+	NodeTCTestExpected     = 0x1
+	NodeTCTestOther        = 0x2
 
 	RubyFrameTypeNone     = 0x0
 	RubyFrameTypeCmeIseq  = 0x1
@@ -624,5 +643,7 @@ var MetricsTranslation = []metrics.MetricID{
 	0x7f: metrics.IDUnwindThreadContextReadSuccesses,
 	0x80: metrics.IDUnwindThreadContextAttrsTruncated,
 	0x81: metrics.IDNestedEventDrop,
+	0x82: metrics.IDUnwindThreadContextNodeErrRead,
+	0x83: metrics.IDUnwindThreadContextNodeErrInvalid,
 	0x76: metrics.IDCUPTIEventsRingbufFull,
 }
