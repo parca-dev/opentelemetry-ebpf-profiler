@@ -303,6 +303,10 @@ func (p *cubinProcess) GetProcessMeta([]process.MetaEnricher) process.Meta {
 	return process.Meta{}
 }
 func (p *cubinProcess) GetExe() (libpf.String, error) { return libpf.NullString, nil }
+
+// GetAuxvHash returns 0: a cubin has no auxiliary vector, so exec detection
+// based on it does not apply.
+func (p *cubinProcess) GetAuxvHash() (uint64, error) { return 0, nil }
 func (p *cubinProcess) IterateMappings(_ func(m process.RawMapping) bool) (uint32, error) {
 	return 0, nil
 }
